@@ -132,3 +132,26 @@ model, result = trainer.retrain(
 )
 print(f"Retrained to version: {result['version']}, Val F1: {result['best_f1']}")
 ```
+
+---
+
+## Launch Human-in-the-Loop Web Studio
+
+```bash
+# Launch interactive web studio
+ecommerce-ner studio --port 8000
+```
+Open **`http://127.0.0.1:8000`** for interactive drag-to-highlight tagging, hotkeys, active learning queue management, and 1-click model retraining.
+
+---
+
+## Adding & Extending Models
+
+For detailed architecture guides, code templates, and walkthroughs on integrating custom models:
+- **[Model Extension & Integration Guide](docs/MODEL_EXTENSION_GUIDE.md)**
+  - Upgrading to transformer backbones (`en_core_web_trf`, `DeBERTa`, `RoBERTa`)
+  - Adding custom entity categories and taxonomies
+  - Adding multi-task heads (`textcat` product categorization)
+  - Upgrading / regenerating product dense embeddings (`sentence-transformers`, `BGE`)
+  - Entity linking & canonical catalog normalization
+
