@@ -1,0 +1,317 @@
+"""Command Line Interface for the E-commerce spaCy NER pipeline."""
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+from typing import Optional
+
+from rich import print as rprint
+from rich.console import Console
+from rich.table import Table
+
+from ecommerce_ner.bootstrapper import SilverAnnotationBootstrapper
+from ecommerce_ner.config import PipelineConfig
+from ecommerce_ner.data_loader import AmazonProductsLoader
+from ecommerce_ner.embeddings import EmbeddingStore
+from ecommerce_ner.inference import EcommercePredictor
+from ecommerce_ner.model import EcommerceNERModel
+from ecommerce_ner.trainer import EcommerceNERTrainer
+
+console = Console()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+
+def cmd_bootstrap(args):
+    """Generate silver training data from products.csv."""
+    console.rule("[bold cyan]Bootstrapping Silver Training Data")
+    config = PipelineConfig()
+    loader = AmazonProductsLoader(args.csv)
+    bootstrapper = SilverAnnotationBootstrapper(config=config)
+
+    with console.status(f"[bold green]Processing up to {args.limit} records from {args.csv}..."):
+        result = bootstrapper.generate_silver_dataset(
+            loader=loader,
+            limit=args.limit,
+            output_dir=args.output,
+        )
+
+    table = Table(title="Generated Silver Dataset")
+    table.add_column("Split", style="cyan")
+    table.add_column("Count", style="green")
+    table.add_column("Path", style="magenta")
+    table.add_row("Train", str(result["n_train"]), str(result["train_path"]))
+    table.add_row("Dev/Val", str(result["n_val"]), str(result["val_path"]))
+    table.add_row("Test", str(result["n_test"]), str(result["test_path"]))
+    console.print(table)
+    rprint(f"[bold green]✔ Saved silver training JSON to:[/] {result['train_json']}")
+
+
+def cmd_train(args):
+    """Train baseline spaCy NER model."""
+    console.rule("[bold cyan]Training Baseline NER Model")
+    config = PipelineConfig()
+    trainer = EcommerceNERTrainer(config=config)
+
+    train_path = Path(args.train or config.output_dir / "train.spacy")
+    val_path = Path(args.val or config.output_dir / "dev.spacy")
+
+    if not train_path.exists():
+        rprint(f"[bold red]Error:[/] Training file not found at {train_path}. Run 'bootstrap' first.")
+        sys.exit(1)
+
+    rprint(f"[bold blue]Training file:[/] {train_path}")
+    rprint(f"[bold blue]Validation file:[/] {val_path}")
+    rprint(f"[bold blue]Epochs:[/] {args.epochs} | [bold blue]Base model:[/] {args.base_model}")
+
+    config.base_spacy_model = args.base_model
+    model, result = trainer.train(
+        train_data=train_path,
+        val_data=val_path if val_path.exists() else None,
+        n_epochs=args.epochs,
+        output_dir=args.output,
+    )
+
+    rprint(f"\n[bold green]✔ Training complete! Best validation F1: {result['best_f1']:.4f}[/]")
+    rprint(f"[bold green]✔ Model saved to:[/] {result['saved_to']}")
+
+
+def cmd_retrain(args):
+    """Incrementally retrain model on new human annotations / corrections."""
+    console.rule("[bold magenta]Incremental Retraining (Active Learning / Feedback)")
+    config = PipelineConfig()
+    trainer = EcommerceNERTrainer(config=config)
+
+    feedback_path = Path(args.feedback)
+    if not feedback_path.exists():
+        rprint(f"[bold red]Error:[/] Feedback file not found: {feedback_path}")
+        sys.exit(1)
+
+    base_model = args.model or config.latest_model_dir
+    val_path = Path(args.val or config.output_dir / "dev.spacy")
+
+    rprint(f"[bold blue]Loading base model from:[/] {base_model}")
+    rprint(f"[bold blue]Applying feedback from:[/] {feedback_path}")
+    rprint(f"[bold blue]Replay ratio:[/] {args.replay_ratio} | [bold blue]Epochs:[/] {args.epochs}")
+
+    model, result = trainer.retrain(
+        new_annotations=feedback_path,
+        base_model_path=base_model,
+        val_data=val_path if val_path.exists() else None,
+        replay_ratio=args.replay_ratio,
+        n_epochs=args.epochs,
+        output_dir=args.output,
+    )
+
+    rprint(f"\n[bold green]✔ Retraining successful! Version: {result['version']}[/]")
+    rprint(f"[bold green]✔ Best Val F1: {result['best_f1']:.4f}[/]")
+    rprint(f"[bold green]✔ Version checkpoint saved to:[/] {result['version_dir']}")
+    rprint(f"[bold green]✔ Latest model updated at:[/] {result['latest_dir']}")
+
+
+def cmd_evaluate(args):
+    """Evaluate a trained model against a test dataset."""
+    console.rule("[bold cyan]Model Evaluation")
+    config = PipelineConfig()
+    trainer = EcommerceNERTrainer(config=config)
+
+    model_path = args.model or config.latest_model_dir
+    test_path = Path(args.test or config.output_dir / "test.spacy")
+
+    if not Path(model_path).exists():
+        rprint(f"[bold red]Error:[/] Model not found at {model_path}")
+        sys.exit(1)
+    if not test_path.exists():
+        rprint(f"[bold red]Error:[/] Test data not found at {test_path}")
+        sys.exit(1)
+
+    model = EcommerceNERModel.load(model_path, config=config)
+    metrics = trainer.evaluate(model, test_path)
+
+    table = Table(title=f"Evaluation Results ({metrics['n_samples']} samples)")
+    table.add_column("Metric / Label", style="cyan")
+    table.add_column("Precision", style="yellow")
+    table.add_column("Recall", style="magenta")
+    table.add_column("F1-Score", style="green")
+
+    table.add_row(
+        "[bold]OVERALL[/]",
+        f"{metrics['ents_p']:.4f}",
+        f"{metrics['ents_r']:.4f}",
+        f"[bold]{metrics['ents_f']:.4f}[/]",
+    )
+
+    for label, s in metrics.get("ents_per_type", {}).items():
+        table.add_row(label, f"{s['p']:.4f}", f"{s['r']:.4f}", f"{s['f']:.4f}")
+
+    console.print(table)
+
+
+def cmd_predict(args):
+    """Run inference on text string or product sample."""
+    console.rule("[bold green]NER Prediction")
+    config = PipelineConfig()
+    model_path = args.model or config.latest_model_dir
+
+    if not Path(model_path).exists():
+        rprint(f"[bold red]Error:[/] Model not found at {model_path}. Train a model first.")
+        sys.exit(1)
+
+    predictor = EcommercePredictor(model_path=model_path, config=config)
+
+    if args.text:
+        text = args.text
+    else:
+        # Load sample from products.csv
+        loader = AmazonProductsLoader(args.csv)
+        sample = next(loader.stream_records(limit=1, load_embeddings=False))
+        text = sample.title
+
+    res = predictor.model.predict_entities(text)
+
+    rprint(f"\n[bold yellow]Input Text:[/] {text}\n")
+
+    table = Table(title="Extracted Entities")
+    table.add_column("Entity Text", style="bold green")
+    table.add_column("Label", style="cyan")
+    table.add_column("Span (Start-End)", style="magenta")
+    table.add_column("Confidence", style="yellow")
+
+    for ent in res["entities"]:
+        table.add_row(
+            ent["text"],
+            ent["label"],
+            f"{ent['start_char']} - {ent['end_char']}",
+            f"{ent.get('score', 1.0):.2f}",
+        )
+
+    console.print(table)
+
+
+def cmd_sample_active(args):
+    """Sample candidate items for active learning using uncertainty & 768d embeddings."""
+    console.rule("[bold cyan]Active Learning Candidate Sampling")
+    config = PipelineConfig()
+    model_path = args.model or config.latest_model_dir
+
+    if not Path(model_path).exists():
+        rprint(f"[bold red]Error:[/] Model not found at {model_path}. Train a model first.")
+        sys.exit(1)
+
+    model = EcommerceNERModel.load(model_path, config=config)
+    loader = AmazonProductsLoader(args.csv)
+
+    with console.status(f"[bold green]Loading records and 768d embeddings from {args.csv}..."):
+        records = loader.load_batch(n_samples=args.pool_size, load_embeddings=True)
+
+    emb_store = EmbeddingStore(records)
+
+    with console.status("[bold green]Running uncertainty & embedding diversity ranking..."):
+        candidates = emb_store.sample_active_learning_pool(
+            model=model,
+            n_samples=args.n_samples,
+            uncertainty_weight=args.uncertainty_weight,
+            diversity_weight=args.diversity_weight,
+        )
+
+    out_file = Path(args.output)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    export_data = []
+    for c in candidates:
+        export_data.append({
+            "parent_asin": c.parent_asin,
+            "text": c.text,
+            "brand_hint": c.brand,
+            "category": c.category,
+            "uncertainty_score": c.uncertainty_score,
+            "diversity_score": c.diversity_score,
+            "combined_priority": c.combined_priority,
+            "model_predictions": c.model_predictions,
+        })
+
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump(export_data, f, indent=2)
+
+    table = Table(title=f"Sampled Top {len(candidates)} Active Learning Candidates")
+    table.add_column("ASIN", style="cyan")
+    table.add_column("Title", style="white")
+    table.add_column("Uncertainty", style="yellow")
+    table.add_column("Diversity", style="magenta")
+    table.add_column("Priority", style="bold green")
+
+    for c in candidates[:10]:
+        title_snippet = c.text[:50] + "..." if len(c.text) > 50 else c.text
+        table.add_row(
+            c.parent_asin,
+            title_snippet,
+            f"{c.uncertainty_score:.2f}",
+            f"{c.diversity_score:.2f}",
+            f"{c.combined_priority:.2f}",
+        )
+
+    console.print(table)
+    rprint(f"\n[bold green]✔ Exported active learning queue to:[/] {out_file.resolve()}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="E-commerce Retrainable spaCy NER Pipeline")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # bootstrap
+    p_boot = subparsers.add_parser("bootstrap", help="Generate silver annotations from products.csv")
+    p_boot.add_argument("--csv", default="products.csv", help="Path to products.csv")
+    p_boot.add_argument("--limit", type=int, default=3000, help="Number of records to process")
+    p_boot.add_argument("--output", default="data_processed", help="Output directory for .spacy files")
+    p_boot.set_defaults(func=cmd_bootstrap)
+
+    # train
+    p_train = subparsers.add_parser("train", help="Train baseline spaCy NER model")
+    p_train.add_argument("--train", help="Path to train.spacy")
+    p_train.add_argument("--val", help="Path to dev.spacy")
+    p_train.add_argument("--epochs", type=int, default=10, help="Training epochs")
+    p_train.add_argument("--base-model", default="en_core_web_sm", help="Base spaCy model or blank:en")
+    p_train.add_argument("--output", default="models/ner_latest", help="Output model directory")
+    p_train.set_defaults(func=cmd_train)
+
+    # retrain
+    p_retrain = subparsers.add_parser("retrain", help="Incrementally retrain model on new feedback")
+    p_retrain.add_argument("--feedback", required=True, help="JSON file containing new human annotations")
+    p_retrain.add_argument("--model", help="Base model directory to fine-tune")
+    p_retrain.add_argument("--val", help="Validation dataset path")
+    p_retrain.add_argument("--replay-ratio", type=float, default=0.25, help="Proportion of replay buffer samples")
+    p_retrain.add_argument("--epochs", type=int, default=6, help="Retraining epochs")
+    p_retrain.add_argument("--output", default="models/ner_latest", help="Output model directory")
+    p_retrain.set_defaults(func=cmd_retrain)
+
+    # evaluate
+    p_eval = subparsers.add_parser("evaluate", help="Evaluate model on test dataset")
+    p_eval.add_argument("--model", help="Path to model directory")
+    p_eval.add_argument("--test", help="Path to test.spacy")
+    p_eval.set_defaults(func=cmd_evaluate)
+
+    # predict
+    p_pred = subparsers.add_parser("predict", help="Predict entities on raw text")
+    p_pred.add_argument("--text", help="Text to extract entities from")
+    p_pred.add_argument("--csv", default="products.csv", help="products.csv path if text is not provided")
+    p_pred.add_argument("--model", help="Path to model directory")
+    p_pred.set_defaults(func=cmd_predict)
+
+    # sample-active
+    p_active = subparsers.add_parser("sample-active", help="Sample active learning candidate pool")
+    p_active.add_argument("--csv", default="products.csv", help="Path to products.csv")
+    p_active.add_argument("--model", help="Model directory")
+    p_active.add_argument("--pool-size", type=int, default=500, help="Initial candidate pool size to load")
+    p_active.add_argument("--n-samples", type=int, default=30, help="Number of items to sample for labeling")
+    p_active.add_argument("--uncertainty-weight", type=float, default=0.6, help="Weight for uncertainty")
+    p_active.add_argument("--diversity-weight", type=float, default=0.4, help="Weight for embedding diversity")
+    p_active.add_argument("--output", default="data_processed/active_learning_queue.json", help="Export file")
+    p_active.set_defaults(func=cmd_sample_active)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
