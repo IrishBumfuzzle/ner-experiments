@@ -255,9 +255,31 @@ def cmd_sample_active(args):
     rprint(f"\n[bold green]✔ Exported active learning queue to:[/] {out_file.resolve()}")
 
 
+def cmd_studio(args):
+    """Launch the Human-in-the-Loop Active Learning Annotation Studio Web App."""
+    import uvicorn
+    console.rule("[bold magenta]Starting E-Commerce NER Annotation Studio")
+    rprint(f"[bold green]✔ Server starting on http://{args.host}:{args.port}[/]")
+    rprint("[cyan]Press Ctrl+C to stop.[/]")
+    uvicorn.run("ecommerce_ner.web.app:app", host=args.host, port=args.port, reload=args.reload)
+
+
 def main():
     parser = argparse.ArgumentParser(description="E-commerce Retrainable spaCy NER Pipeline")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # studio / web
+    p_studio = subparsers.add_parser("studio", help="Launch Human Annotation & Active Learning Web Studio")
+    p_studio.add_argument("--host", default="127.0.0.1", help="Server host IP")
+    p_studio.add_argument("--port", type=int, default=8000, help="Server port")
+    p_studio.add_argument("--reload", action="store_true", help="Auto-reload on code changes")
+    p_studio.set_defaults(func=cmd_studio)
+
+    p_web = subparsers.add_parser("web", help="Alias for studio")
+    p_web.add_argument("--host", default="127.0.0.1", help="Server host IP")
+    p_web.add_argument("--port", type=int, default=8000, help="Server port")
+    p_web.add_argument("--reload", action="store_true", help="Auto-reload on code changes")
+    p_web.set_defaults(func=cmd_studio)
 
     # bootstrap
     p_boot = subparsers.add_parser("bootstrap", help="Generate silver annotations from products.csv")

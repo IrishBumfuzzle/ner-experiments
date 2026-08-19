@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Amazon Products NER - Active Learning & Annotation Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+  <!-- Top Navigation Header -->
+  <header class="app-header">
+    <div class="brand-wrapper">
+      <div class="brand-icon">🛍️</div>
+      <div>
+        <h1 class="brand-title" style="font-size: 16px; margin: 0;">E-Commerce NER Studio</h1>
+      </div>
+    </div>
+
+    <!-- Navigation Tabs -->
+    <nav class="nav-tabs">
+      <button class="nav-tab-btn active" id="tab-btn-annotate" onclick="switchTab('annotate')">
+        <span>✏️</span> Annotate
+      </button>
+      <button class="nav-tab-btn" id="tab-btn-queue" onclick="switchTab('queue')">
+        <span>⚡</span> Active Queue
+      </button>
+      <button class="nav-tab-btn" id="tab-btn-retrain" onclick="switchTab('retrain')">
+        <span>🔄</span> Retrain Hub
+      </button>
+      <button class="nav-tab-btn" id="tab-btn-playground" onclick="switchTab('playground')">
+        <span>🧪</span> Playground
+      </button>
+      <button class="nav-tab-btn" id="tab-btn-analytics" onclick="switchTab('analytics')">
+        <span>📊</span> Dataset
+      </button>
+    </nav>
+
+    <!-- Header Status Badges -->
+    <div class="header-badges">
+      <div class="status-badge" id="header-model-status">
+        <span class="status-dot"></span>
+        <span id="lbl-model-ver">Model: Loading...</span>
+      </div>
+      <div class="metric-pill">
+        Val F1: <strong id="lbl-val-f1">--</strong>
+      </div>
+      <div class="metric-pill">
+        Human Annotated: <strong id="lbl-human-count">0</strong>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main View Area -->
+  <main class="main-container">
+
+    <!-- 1. ANNOTATION WORKSPACE TAB -->
+    <section class="tab-pane active" id="view-annotate">
+      <div class="workspace-grid">
+        
+        <!-- Left: Text Canvas & Tagging -->
+        <div class="glass-card">
+          <div class="card-header">
+            <div class="card-title">
+              <span>🎯</span> Product Title Annotation
+            </div>
+            <div style="font-size: 12px; color: var(--text-muted);">
+              Highlight text to label &bull; Click span to delete
+            </div>
+          </div>
+
+          <!-- Label Selector Bar -->
+          <div class="label-selector-bar" id="label-selector-container">
+            <button class="label-btn active" data-label="BRAND" onclick="selectActiveLabel('BRAND')">
+              <span class="key-hint">1</span> BRAND
+            </button>
+            <button class="label-btn" data-label="PRODUCT_TYPE" onclick="selectActiveLabel('PRODUCT_TYPE')">
+              <span class="key-hint">2</span> PRODUCT_TYPE
+            </button>
+            <button class="label-btn" data-label="COMPATIBLE_DEVICE" onclick="selectActiveLabel('COMPATIBLE_DEVICE')">
+              <span class="key-hint">3</span> COMPATIBLE_DEVICE
+            </button>
+            <button class="label-btn" data-label="MATERIAL" onclick="selectActiveLabel('MATERIAL')">
+              <span class="key-hint">4</span> MATERIAL
+            </button>
+            <button class="label-btn" data-label="COLOR_ATTR" onclick="selectActiveLabel('COLOR_ATTR')">
+              <span class="key-hint">5</span> COLOR_ATTR
+            </button>
+          </div>
+
+          <!-- Interactive Text Canvas -->
+          <div class="annotation-canvas-container">
+            <div class="annotation-canvas" id="annotation-canvas" onmouseup="handleTextSelection()">
+              Loading sample...
+            </div>
+          </div>
+
+          <!-- Action Buttons -->
+          <div class="action-btn-bar">
+            <div class="btn-group">
+              <button class="btn btn-secondary" id="btn-accept-suggestions" onclick="acceptModelSuggestions()">
+                <span>🪄</span> Accept Model Suggestions
+              </button>
+              <button class="btn btn-ghost" id="btn-clear-spans" onclick="clearAllSpans()">
+                <span>🗑️</span> Clear All
+              </button>
+            </div>
+            <div class="btn-group">
+              <button class="btn btn-secondary" id="btn-skip-sample" onclick="skipSample()">
+                Skip (Space)
+              </button>
+              <button class="btn btn-success" id="btn-submit-annotation" onclick="submitAnnotation('approved')">
+                <span>✔</span> Approve & Next (Enter)
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Metadata & 768d Vector Neighborhood -->
+        <div class="sidebar-panel">
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="card-title">
+                <span>📦</span> Metadata
+              </div>
+              <span class="metric-pill" id="meta-asin">ASIN: --</span>
+            </div>
+
+            <div class="info-item">
+              <span class="info-label">Brand Hint from Dataset</span>
+              <span class="info-value" id="meta-brand">--</span>
+            </div>
+            <div class="info-item">
+              <span class="info-label">Category</span>
+              <span class="info-value" id="meta-category">--</span>
+            </div>
+            <div class="info-item">
+              <span class="info-label">Price & Rating</span>
+              <span class="info-value" id="meta-price-rating">--</span>
+            </div>
+          </div>
+
+          <!-- 768d Nearest Neighbors -->
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="card-title" style="font-size: 14px;">
+                <span>🌐</span> 768d Similar Products
+              </div>
+            </div>
+            <div id="similar-products-list">
+              <div style="font-size: 12px; color: var(--text-muted);">No vector neighbors available</div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- 2. ACTIVE LEARNING QUEUE TAB -->
+    <section class="tab-pane" id="view-queue">
+      <div class="glass-card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">
+              <span>⚡</span> Active Learning Candidate Queue
+            </div>
+            <div style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">
+              Samples ranked by Model Uncertainty + 768d Embedding Feature Space Diversity
+            </div>
+          </div>
+          <button class="btn btn-primary" id="btn-refresh-queue" onclick="refreshActiveQueue()">
+            <span>🔄</span> Refresh Queue
+          </button>
+        </div>
+
+        <div class="queue-grid" id="queue-cards-container">
+          <div style="color: var(--text-muted); padding: 20px;">Loading candidate queue...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. RETRAINING HUB TAB -->
+    <section class="tab-pane" id="view-retrain">
+      <div class="retrain-grid">
+        
+        <!-- Left: Retraining Controls -->
+        <div class="glass-card">
+          <div class="card-header">
+            <div class="card-title">
+              <span>🚀</span> Incremental Retraining Engine
+            </div>
+          </div>
+
+          <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 20px;">
+            Fine-tunes the spaCy NER model on newly verified human annotations using an <strong>Anti-Forgetting Exemplar Replay Buffer</strong> to maintain knowledge of historical patterns.
+          </p>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px;">
+            <div>
+              <label class="info-label" for="input-retrain-epochs">Epochs</label>
+              <input type="number" id="input-retrain-epochs" class="playground-input" style="min-height: 42px;" value="6" min="1" max="30">
+            </div>
+            <div>
+              <label class="info-label" for="input-replay-ratio">Replay Buffer Ratio</label>
+              <input type="number" id="input-replay-ratio" class="playground-input" style="min-height: 42px;" value="0.25" min="0" max="0.8" step="0.05">
+            </div>
+          </div>
+
+          <div style="margin-bottom: 24px;">
+            <label class="info-label" for="input-learn-rate">Fine-Tuning Learning Rate</label>
+            <input type="number" id="input-learn-rate" class="playground-input" style="min-height: 42px;" value="0.0005" step="0.0001">
+          </div>
+
+          <!-- Training Status HUD -->
+          <div id="retrain-status-box" style="display: none; padding: 16px; background: rgba(0,0,0,0.3); border-radius: var(--radius-md); border: 1px solid var(--border-subtle); margin-bottom: 20px;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+              <span id="retrain-status-text" style="font-weight: 600; font-size: 13px; color: #A5B4FC;">Training in progress...</span>
+              <span id="retrain-epoch-text" style="font-size: 12px; color: var(--text-muted);">Epoch --/--</span>
+            </div>
+            <div class="progress-bar-container">
+              <div class="progress-bar-fill" id="retrain-progress-bar" style="width: 20%;"></div>
+            </div>
+          </div>
+
+          <button class="btn btn-primary" style="width: 100%; justify-content: center; padding: 12px;" id="btn-trigger-retrain" onclick="startRetraining()">
+            <span>⚡</span> Retrain Model on Human Annotations
+          </button>
+        </div>
+
+        <!-- Right: Model Stats & Checkpoints -->
+        <div class="glass-card">
+          <div class="card-header">
+            <div class="card-title">
+              <span>📈</span> Model Performance & Checkpoints
+            </div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px;">
+            <div class="metric-stat-card">
+              <div class="metric-stat-value" id="card-val-f1">94.78%</div>
+              <div class="metric-stat-label">Validation F1 Score</div>
+            </div>
+            <div class="metric-stat-card">
+              <div class="metric-stat-value" id="card-human-count">0</div>
+              <div class="metric-stat-label">Verified Examples</div>
+            </div>
+          </div>
+
+          <div class="card-title" style="font-size: 14px; margin-bottom: 12px;">
+            <span>🏷️</span> Entity Label Performance
+          </div>
+          <table class="data-table" style="margin-bottom: 20px;">
+            <thead>
+              <tr>
+                <th>Entity Type</th>
+                <th>Precision</th>
+                <th>Recall</th>
+                <th>F1-Score</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="entity-mark" data-label="PRODUCT_TYPE">PRODUCT_TYPE</span></td>
+                <td>98.5%</td><td>98.2%</td><td><strong>98.4%</strong></td>
+              </tr>
+              <tr>
+                <td><span class="entity-mark" data-label="MATERIAL">MATERIAL</span></td>
+                <td>97.5%</td><td>98.7%</td><td><strong>98.1%</strong></td>
+              </tr>
+              <tr>
+                <td><span class="entity-mark" data-label="COLOR_ATTR">COLOR_ATTR</span></td>
+                <td>100.0%</td><td>94.3%</td><td><strong>97.1%</strong></td>
+              </tr>
+              <tr>
+                <td><span class="entity-mark" data-label="BRAND">BRAND</span></td>
+                <td>92.8%</td><td>87.2%</td><td><strong>89.9%</strong></td>
+              </tr>
+              <tr>
+                <td><span class="entity-mark" data-label="COMPATIBLE_DEVICE">COMPATIBLE_DEVICE</span></td>
+                <td>87.6%</td><td>88.3%</td><td><strong>88.0%</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- 4. LIVE PLAYGROUND TAB -->
+    <section class="tab-pane" id="view-playground">
+      <div class="glass-card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>🧪</span> Live Model Inference Playground
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <button class="btn btn-ghost" onclick="loadPlaygroundPreset(1)">Preset 1</button>
+            <button class="btn btn-ghost" onclick="loadPlaygroundPreset(2)">Preset 2</button>
+            <button class="btn btn-ghost" onclick="loadPlaygroundPreset(3)">Preset 3</button>
+          </div>
+        </div>
+
+        <div style="margin-bottom: 16px;">
+          <textarea id="playground-text-input" class="playground-input" placeholder="Type or paste any Amazon product title or description..." oninput="debouncePlayground()"></textarea>
+        </div>
+
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+          <span style="font-size: 12px; color: var(--text-muted);">Real-time Beam Search Confidence Inference</span>
+          <button class="btn btn-primary" id="btn-playground-run" onclick="runPlaygroundInference()">
+            <span>⚡</span> Run Inference
+          </button>
+        </div>
+
+        <div class="card-title" style="font-size: 14px; margin-bottom: 12px;">
+          <span>✨</span> Extracted Entities
+        </div>
+        <div id="playground-results-container" style="min-height: 80px; padding: 18px; background: rgba(0,0,0,0.35); border-radius: var(--radius-md); border: 1px solid var(--border-subtle); line-height: 2;">
+          <span style="color: var(--text-muted);">Click "Run Inference" or type above to see extracted entities.</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. ANALYTICS & DATASET TAB -->
+    <section class="tab-pane" id="view-analytics">
+      <div class="glass-card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>📊</span> Verified Human Annotations Database
+          </div>
+          <button class="btn btn-secondary" id="btn-export-json" onclick="exportAnnotationsJSON()">
+            <span>💾</span> Export JSON
+          </button>
+        </div>
+
+        <div style="overflow-x: auto;">
+          <table class="data-table" id="human-annotations-table">
+            <thead>
+              <tr>
+                <th>ASIN</th>
+                <th>Title / Text</th>
+                <th>Entities Count</th>
+                <th>Action</th>
+                <th>Timestamp</th>
+              </tr>
+            </thead>
+            <tbody id="human-annotations-tbody">
+              <tr>
+                <td colspan="5" style="text-align: center; color: var(--text-muted);">No annotations recorded yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <!-- Client Script -->
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
