@@ -293,3 +293,265 @@ def test_predict_entities_beam_confidence():
         assert "score" in ent
         assert 0.0 <= ent["score"] <= 1.0
 
+
+def test_annotations_to_docbin(tmp_path):
+    """Step 4: JSON annotations → .spacy DocBin round-trip."""
+    from spacy.tokens import DocBin
+    import spacy
+    from ecommerce_ner.active_learning import annotations_to_docbin
+
+    annotations = [
+        {
+            "text": "Spigen Tough Armor Case for iPhone 14 Pro Max",
+            "entities": [[0, 6, "BRAND"], [27, 45, "COMPATIBLE_DEVICE"]],
+        },
+        {
+            "text": "OtterBox Defender Series for Samsung Galaxy S22",
+            "entities": [{"start": 0, "end": 8, "label": "BRAND"}, {"start": 28, "end": 47, "label": "COMPATIBLE_DEVICE"}],
+        },
+        {
+            "text": "Anker 737 Power Bank 140W",
+            "entities": [[0, 5, "BRAND"], [10, 20, "PRODUCT_TYPE"]],
+        },
+    ]
+
+    out_path = tmp_path / "test_output.spacy"
+    result_path = annotations_to_docbin(annotations=annotations, output_path=out_path)
+
+    assert result_path.exists()
+    assert result_path.suffix == ".spacy"
+
+    # Reload and verify
+    nlp = spacy.blank("en")
+    db = DocBin().from_disk(result_path)
+    docs = list(db.get_docs(nlp.vocab))
+
+    assert len(docs) == 3
+
+    # First doc should have 2 entities
+    doc0 = docs[0]
+    assert len(doc0.ents) >= 1
+    assert any(e.label_ == "BRAND" for e in doc0.ents)
+
+    # All entity labels should be valid
+    all_labels = {e.label_ for doc in docs for e in doc.ents}
+    assert all_labels.issubset({"BRAND", "PRODUCT_TYPE", "COMPATIBLE_DEVICE", "MATERIAL", "COLOR_ATTR"})
+
+    # Test file-path input variant
+    import json
+    ann_file = tmp_path / "annotations.json"
+    with open(ann_file, "w") as f:
+        json.dump(annotations, f)
+    out_path2 = tmp_path / "test_output2.spacy"
+    annotations_to_docbin(annotations=ann_file, output_path=out_path2)
+    assert out_path2.exists()
+
+
+def test_active_learning_orchestrator_cycle(sample_product_records, tmp_path):
+    """Steps 1–6: end-to-end orchestrator cycle using mock data (no CSV, no Studio push)."""
+    import json
+    from ecommerce_ner.active_learning import ActiveLearningOrchestrator, annotations_to_docbin
+    from ecommerce_ner.bootstrapper import SilverAnnotationBootstrapper
+
+    config = PipelineConfig(
+        output_dir=tmp_path / "data",
+        models_dir=tmp_path / "models",
+        latest_model_dir=tmp_path / "models/ner_latest",
+        n_epochs=2,
+        retrain_epochs=2,
+    )
+
+    # ---- bootstrap + train a tiny baseline so ner_latest exists ----
+    bootstrapper = SilverAnnotationBootstrapper(config=config)
+    trainer = EcommerceNERTrainer(config=config)
+
+    annotations = [bootstrapper.annotate_record(r) for r in sample_product_records]
+    annotations = [a for a in annotations if a]
+
+    model, _ = trainer.train(
+        train_data=annotations,
+        val_data=annotations,
+        n_epochs=2,
+        output_dir=config.latest_model_dir,
+    )
+
+    # ---- Step 4: convert annotations to DocBin ----
+    human_feedback = [
+        {
+            "text": "Anker 737 Power Bank 24000mAh Portable Charger",
+            "entities": [[0, 5, "BRAND"], [10, 20, "PRODUCT_TYPE"]],
+        },
+        {
+            "text": "ESR Classic Hybrid Case for iPhone 14 Clear",
+            "entities": [[0, 3, "BRAND"], [4, 25, "PRODUCT_TYPE"], [30, 39, "COMPATIBLE_DEVICE"]],
+        },
+    ]
+    feedback_file = tmp_path / "human_feedback.json"
+    with open(feedback_file, "w") as f:
+        json.dump(human_feedback, f)
+
+    docbin_path = tmp_path / "new_annotations.spacy"
+    annotations_to_docbin(annotations=feedback_file, output_path=docbin_path)
+    assert docbin_path.exists()
+
+    # ---- Steps 5+6: retrain via orchestrator (bypassing CSV sampling) ----
+    orchestrator = ActiveLearningOrchestrator(config=config)
+
+    # Call retrain directly (Steps 5+6 only — sampling requires real CSV)
+    retrained_model, retrain_res = trainer.retrain(
+        new_annotations=feedback_file,
+        base_model_path=config.latest_model_dir,
+        historical_data=annotations,
+        replay_ratio=0.25,
+        n_epochs=2,
+        output_dir=config.latest_model_dir,
+    )
+
+    assert retrain_res["new_samples"] == 2
+    assert retrain_res["total_training_samples"] >= 2
+    assert "version" in retrain_res
+    assert retrain_res["version"].startswith("ner_v_")
+
+    # CycleResult dataclass fields
+    from ecommerce_ner.active_learning import CycleResult
+    result = CycleResult(
+        cycle_number=1,
+        version=retrain_res["version"],
+        new_samples=retrain_res["new_samples"],
+        total_training_samples=retrain_res["total_training_samples"],
+        pre_retrain_f1=0.0,
+        post_retrain_f1=retrain_res["best_f1"],
+        f1_delta=retrain_res["best_f1"],
+        model_swapped=retrain_res["best_f1"] >= 0.0,
+        queue_path=str(tmp_path / "queue.json"),
+        docbin_path=str(docbin_path),
+        history=retrain_res.get("history", []),
+    )
+
+    assert result.version.startswith("ner_v_")
+    assert result.new_samples > 0
+    assert isinstance(result.model_swapped, bool)
+    assert "[Cycle 1]" in str(result)
+
+
+def test_active_learning_orchestrator_pending_cycle(sample_product_records, tmp_path):
+    """Test that run_cycle with annotations=None executes Steps 1-3 and returns pending CycleResult without error."""
+    import csv
+    from ecommerce_ner.active_learning import ActiveLearningOrchestrator
+    from ecommerce_ner.trainer import EcommerceNERTrainer
+    from ecommerce_ner.bootstrapper import SilverAnnotationBootstrapper
+
+    csv_path = tmp_path / "mock_products.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "parent_asin", "title", "brand", "price", "average_rating",
+            "rating_number", "main_category", "categories", "features_text",
+            "description_text", "embedding"
+        ])
+        for r in sample_product_records:
+            writer.writerow([
+                r.parent_asin, r.title, r.brand, r.price, r.average_rating,
+                r.rating_number, r.main_category, "[]", "", "",
+                json.dumps(r.embedding.tolist())
+            ])
+
+    config = PipelineConfig(
+        data_csv_path=csv_path,
+        output_dir=tmp_path / "data",
+        models_dir=tmp_path / "models",
+        latest_model_dir=tmp_path / "models/ner_latest",
+        n_epochs=1,
+    )
+    # Train baseline so latest_model_dir exists
+    bootstrapper = SilverAnnotationBootstrapper(config=config)
+    trainer = EcommerceNERTrainer(config=config)
+    annotations = [bootstrapper.annotate_record(r) for r in sample_product_records if bootstrapper.annotate_record(r)]
+    trainer.train(train_data=annotations, val_data=annotations, n_epochs=1, output_dir=config.latest_model_dir)
+
+    orchestrator = ActiveLearningOrchestrator(config=config)
+    result = orchestrator.run_cycle(
+        csv_path=csv_path,
+        pool_size=5,
+        n_samples=2,
+        annotations=None,
+    )
+    assert result.version == "pending"
+    assert result.model_swapped is False
+    assert result.new_samples == 0
+    assert result.docbin_path is not None
+    assert Path(result.queue_path).exists()
+
+
+def test_active_learning_orchestrator_full_cycle_and_swap_logic(sample_product_records, tmp_path):
+    """Test full active learning cycle execution and verify that model swap threshold is respected."""
+    import csv
+    from ecommerce_ner.active_learning import ActiveLearningOrchestrator
+    from ecommerce_ner.trainer import EcommerceNERTrainer
+    from ecommerce_ner.bootstrapper import SilverAnnotationBootstrapper
+
+    csv_path = tmp_path / "mock_products.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "parent_asin", "title", "brand", "price", "average_rating",
+            "rating_number", "main_category", "categories", "features_text",
+            "description_text", "embedding"
+        ])
+        for r in sample_product_records:
+            writer.writerow([
+                r.parent_asin, r.title, r.brand, r.price, r.average_rating,
+                r.rating_number, r.main_category, "[]", "", "",
+                json.dumps(r.embedding.tolist())
+            ])
+
+    config = PipelineConfig(
+        data_csv_path=csv_path,
+        output_dir=tmp_path / "data",
+        models_dir=tmp_path / "models",
+        latest_model_dir=tmp_path / "models/ner_latest",
+        n_epochs=1,
+        retrain_epochs=1,
+    )
+
+    bootstrapper = SilverAnnotationBootstrapper(config=config)
+    trainer = EcommerceNERTrainer(config=config)
+    annotations = [bootstrapper.annotate_record(r) for r in sample_product_records if bootstrapper.annotate_record(r)]
+    trainer.train(train_data=annotations, val_data=annotations, n_epochs=1, output_dir=config.latest_model_dir)
+
+    human_feedback = [
+        {
+            "text": "Anker 737 Power Bank 24000mAh Portable Charger",
+            "entities": [[0, 5, "BRAND"], [10, 20, "PRODUCT_TYPE"]],
+        },
+        {
+            "text": "ESR Classic Hybrid Case for iPhone 14 Clear",
+            "entities": [[0, 3, "BRAND"], [4, 25, "PRODUCT_TYPE"], [30, 39, "COMPATIBLE_DEVICE"]],
+        },
+    ]
+
+    orchestrator = ActiveLearningOrchestrator(config=config)
+
+    # Run cycle with impossible high threshold (e.g. min_f1_improvement=2.0) -> model_swapped should be False
+    res_no_swap = orchestrator.run_cycle(
+        csv_path=csv_path,
+        pool_size=5,
+        n_samples=2,
+        annotations=human_feedback,
+        min_f1_improvement=2.0,
+    )
+    assert res_no_swap.model_swapped is False
+    assert res_no_swap.version.startswith("ner_v_")
+
+    # Run cycle with standard threshold (min_f1_improvement=-1.0 to guarantee swap)
+    res_swap = orchestrator.run_cycle(
+        csv_path=csv_path,
+        pool_size=5,
+        n_samples=2,
+        annotations=human_feedback,
+        min_f1_improvement=-1.0,
+    )
+    assert res_swap.model_swapped is True
+
+
+

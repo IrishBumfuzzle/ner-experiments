@@ -296,7 +296,7 @@ class EcommerceNERTrainer:
         # Versioned output directory
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         version_dir = cfg.models_dir / f"ner_v_{timestamp}"
-        latest_dir = Path(output_dir or cfg.latest_model_dir)
+        latest_dir = Path(output_dir) if output_dir is not None else None
 
         for epoch in range(1, n_epochs + 1):
             random.seed(cfg.random_seed + epoch)
@@ -342,14 +342,15 @@ class EcommerceNERTrainer:
                         "history": history,
                     },
                 )
-                model.save(
-                    latest_dir,
-                    metadata={
-                        "version": f"ner_v_{timestamp}",
-                        "val_f1": best_f1,
-                        "timestamp": timestamp,
-                    },
-                )
+                if latest_dir is not None:
+                    model.save(
+                        latest_dir,
+                        metadata={
+                            "version": f"ner_v_{timestamp}",
+                            "val_f1": best_f1,
+                            "timestamp": timestamp,
+                        },
+                    )
             else:
                 epochs_without_improvement += 1
                 if epochs_without_improvement >= patience:
@@ -359,13 +360,15 @@ class EcommerceNERTrainer:
                     break
 
         # Reload best saved model checkpoint from disk
-        if latest_dir.exists():
+        if version_dir.exists():
+            model = EcommerceNERModel.load(version_dir, config=cfg)
+        elif latest_dir is not None and latest_dir.exists():
             model = EcommerceNERModel.load(latest_dir, config=cfg)
 
         retrain_result = {
             "version": f"ner_v_{timestamp}",
             "version_dir": str(version_dir.resolve()),
-            "latest_dir": str(latest_dir.resolve()),
+            "latest_dir": str(latest_dir.resolve()) if latest_dir is not None else None,
             "best_f1": best_f1,
             "new_samples": len(new_examples),
             "total_training_samples": len(combined_examples),

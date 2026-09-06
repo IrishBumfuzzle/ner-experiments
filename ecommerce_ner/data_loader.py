@@ -4,7 +4,7 @@ import ast
 import csv
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Generator, Iterator, List, Optional, Union
 
@@ -24,14 +24,10 @@ class ProductRecord:
     average_rating: Optional[float] = None
     rating_number: Optional[int] = None
     main_category: str = ""
-    categories: List[str] = None  # type: ignore
+    categories: List[str] = field(default_factory=list)
     features_text: str = ""
     description_text: str = ""
     embedding: Optional[np.ndarray] = None
-
-    def __post_init__(self):
-        if self.categories is None:
-            self.categories = []
 
     @property
     def full_text(self) -> str:

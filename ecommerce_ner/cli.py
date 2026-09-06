@@ -11,6 +11,7 @@ from rich import print as rprint
 from rich.console import Console
 from rich.table import Table
 
+from ecommerce_ner.active_learning import ActiveLearningOrchestrator, annotations_to_docbin
 from ecommerce_ner.bootstrapper import SilverAnnotationBootstrapper
 from ecommerce_ner.config import PipelineConfig
 from ecommerce_ner.data_loader import AmazonProductsLoader
@@ -255,6 +256,79 @@ def cmd_sample_active(args):
     rprint(f"\n[bold green]✔ Exported active learning queue to:[/] {out_file.resolve()}")
 
 
+def cmd_convert_annotations(args):
+    """Step 4: Convert human-approved JSON annotations to a spaCy DocBin (.spacy) file."""
+    console.rule("[bold cyan]Converting JSON Annotations → spaCy DocBin")
+    input_path = Path(args.input)
+    output_path = Path(args.output)
+
+    if not input_path.exists():
+        rprint(f"[bold red]Error:[/] Input file not found: {input_path}")
+        sys.exit(1)
+
+    rprint(f"[bold blue]Input JSON:[/] {input_path}")
+    rprint(f"[bold blue]Output .spacy:[/] {output_path}")
+
+    with console.status("[bold green]Converting annotations..."):
+        out = annotations_to_docbin(annotations=input_path, output_path=output_path)
+
+    rprint(f"\n[bold green]✔ DocBin written to:[/] {out.resolve()}")
+
+
+def cmd_run_cycle(args):
+    """Run a complete active learning cycle (Steps 1–6) and report results."""
+    console.rule("[bold magenta]Active Learning: Full 6-Step Cycle")
+    config = PipelineConfig()
+    orchestrator = ActiveLearningOrchestrator(config=config)
+
+    annotations = Path(args.annotations) if args.annotations else None
+    if annotations and not annotations.exists():
+        rprint(f"[bold red]Error:[/] Annotations file not found: {annotations}")
+        sys.exit(1)
+
+    rprint(f"[bold blue]Pool size:[/] {args.pool_size}  |  [bold blue]Annotation budget (K):[/] {args.n_samples}")
+    rprint(f"[bold blue]Replay ratio:[/] {args.replay_ratio}  |  [bold blue]Epochs:[/] {args.epochs}")
+    if annotations:
+        rprint(f"[bold blue]Annotations:[/] {annotations}")
+    else:
+        rprint("[yellow]No --annotations provided — will execute Steps 1–3 only (sampling).[/]")
+
+    with console.status("[bold green]Running active learning cycle..."):
+        result = orchestrator.run_cycle(
+            csv_path=args.csv,
+            pool_size=args.pool_size,
+            n_samples=args.n_samples,
+            uncertainty_weight=args.uncertainty_weight,
+            diversity_weight=args.diversity_weight,
+            annotations=annotations,
+            replay_ratio=args.replay_ratio,
+            n_epochs=args.epochs,
+            push_to_studio=args.push_to_studio,
+            studio_host=args.studio_host,
+            studio_port=args.studio_port,
+        )
+
+    from rich.table import Table
+    table = Table(title=f"Cycle {result.cycle_number} Summary")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Version", result.version)
+    table.add_row("New Samples", str(result.new_samples))
+    table.add_row("Total Training Samples", str(result.total_training_samples))
+    table.add_row("Pre-Retrain Test F1", f"{result.pre_retrain_f1:.4f}")
+    table.add_row("Post-Retrain Test F1", f"{result.post_retrain_f1:.4f}")
+    table.add_row("F1 Delta", f"{result.f1_delta:+.4f}")
+    table.add_row("Model Swapped", "✔ Yes" if result.model_swapped else "✘ No")
+    table.add_row("Queue Path", result.queue_path)
+    table.add_row("DocBin Path", result.docbin_path)
+    console.print(table)
+
+    if result.version != "pending":
+        rprint(f"\n[bold green]✔ Cycle {result.cycle_number} complete![/] {result}")
+    else:
+        rprint("\n[bold yellow]Steps 1–3 complete. Annotate the queue and re-run with --annotations to close the loop.[/]")
+
+
 def cmd_studio(args):
     """Launch the Human-in-the-Loop Active Learning Annotation Studio Web App."""
     import uvicorn
@@ -267,6 +341,43 @@ def cmd_studio(args):
 def main():
     parser = argparse.ArgumentParser(description="E-commerce Retrainable spaCy NER Pipeline")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # convert-annotations (Step 4)
+    p_convert = subparsers.add_parser(
+        "convert-annotations",
+        help="Step 4: Convert human-approved JSON annotations to spaCy DocBin (.spacy)",
+    )
+    p_convert.add_argument("--input", required=True, help="Input JSON annotations file")
+    p_convert.add_argument(
+        "--output", default="data_processed/new_annotations.spacy", help="Output .spacy path"
+    )
+    p_convert.set_defaults(func=cmd_convert_annotations)
+
+    # run-cycle (Steps 1–6)
+    p_cycle = subparsers.add_parser(
+        "run-cycle",
+        help="Run a complete active learning cycle (Steps 1–6): sample → annotate → retrain → eval",
+    )
+    p_cycle.add_argument("--csv", default="products.csv", help="Path to products.csv")
+    p_cycle.add_argument("--pool-size", type=int, default=5000, help="Unlabeled pool size to score")
+    p_cycle.add_argument("--n-samples", type=int, default=50, help="Annotation budget (K)")
+    p_cycle.add_argument("--uncertainty-weight", type=float, default=0.6, help="Uncertainty blend weight")
+    p_cycle.add_argument("--diversity-weight", type=float, default=0.4, help="Diversity blend weight")
+    p_cycle.add_argument(
+        "--annotations",
+        default=None,
+        help="Path to collected human annotations JSON (Steps 4–6). Omit to run Steps 1–3 only.",
+    )
+    p_cycle.add_argument("--replay-ratio", type=float, default=0.25, help="Exemplar replay fraction")
+    p_cycle.add_argument("--epochs", type=int, default=6, help="Retraining epochs")
+    p_cycle.add_argument(
+        "--push-to-studio",
+        action="store_true",
+        help="POST candidate queue to running Web Studio after sampling",
+    )
+    p_cycle.add_argument("--studio-host", default="127.0.0.1", help="Studio host for push")
+    p_cycle.add_argument("--studio-port", type=int, default=8000, help="Studio port for push")
+    p_cycle.set_defaults(func=cmd_run_cycle)
 
     # studio / web
     p_studio = subparsers.add_parser("studio", help="Launch Human Annotation & Active Learning Web Studio")

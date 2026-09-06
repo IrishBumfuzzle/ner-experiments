@@ -54,7 +54,8 @@ class StudioState:
         self.embedding_store: Optional[EmbeddingStore] = None
         self.cached_records: List[ProductRecord] = []
 
-        # Retraining task state
+        # Concurrency locks
+        self.annotation_lock = threading.Lock()
         self.retrain_lock = threading.Lock()
         self.retrain_state = {
             "is_training": False,
@@ -115,28 +116,32 @@ class StudioState:
             return []
 
     def save_human_annotation(self, annotation: Dict[str, Any]) -> int:
-        """Append or update a human annotation record."""
-        data = self.load_human_annotations()
-        # Check if already exists for this asin or text
-        existing_idx = None
-        for i, item in enumerate(data):
-            if item.get("parent_asin") and item.get("parent_asin") == annotation.get("parent_asin"):
-                existing_idx = i
-                break
-            elif item.get("text") == annotation.get("text"):
-                existing_idx = i
-                break
+        """Append or update a human annotation record thread-safely and atomically."""
+        with self.annotation_lock:
+            data = self.load_human_annotations()
+            # Check if already exists for this asin or text
+            existing_idx = None
+            for i, item in enumerate(data):
+                if item.get("parent_asin") and item.get("parent_asin") == annotation.get("parent_asin"):
+                    existing_idx = i
+                    break
+                elif item.get("text") == annotation.get("text"):
+                    existing_idx = i
+                    break
 
-        annotation["timestamp"] = time.time()
-        if existing_idx is not None:
-            data[existing_idx] = annotation
-        else:
-            data.append(annotation)
+            annotation["timestamp"] = time.time()
+            if existing_idx is not None:
+                data[existing_idx] = annotation
+            else:
+                data.append(annotation)
 
-        with open(self.annotations_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            # Atomic write to temporary file and replace
+            tmp_file = self.annotations_file.with_suffix(".tmp")
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp_file, self.annotations_file)
 
-        return len(data)
+            return len(data)
 
 
 state = StudioState()
@@ -192,8 +197,9 @@ def get_stats():
             if lbl in label_counts:
                 label_counts[lbl] += 1
 
+    total_records = len(state.cached_records)
     return {
-        "total_dataset_records": 88046,
+        "total_dataset_records": total_records if total_records > 0 else 88046,
         "cached_vector_records": len(state.cached_records),
         "human_annotations_count": len(human_annos),
         "label_counts": label_counts,

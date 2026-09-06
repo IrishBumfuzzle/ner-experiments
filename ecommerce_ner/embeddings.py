@@ -175,8 +175,11 @@ class EmbeddingStore:
             uncertainty, ents = self.calculate_uncertainty(model, rec)
 
             # Diversity score based on distance from precomputed global centroid
-            rec_emb = rec.embedding / max(np.linalg.norm(rec.embedding), 1e-6)
-            diversity = 1.0 - float(np.dot(rec_emb, global_center))  # Farthest from center = higher diversity
+            if rec.embedding is not None and len(rec.embedding) > 0:
+                rec_emb = rec.embedding / max(np.linalg.norm(rec.embedding), 1e-6)
+                diversity = 1.0 - float(np.dot(rec_emb, global_center))  # Farthest from center = higher diversity
+            else:
+                diversity = 0.5
 
             combined_priority = (uncertainty_weight * uncertainty) + (diversity_weight * diversity)
 

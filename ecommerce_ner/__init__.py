@@ -1,5 +1,10 @@
 """E-commerce Retrainable spaCy NER Pipeline."""
 
+from ecommerce_ner.active_learning import (
+    ActiveLearningOrchestrator,
+    CycleResult,
+    annotations_to_docbin,
+)
 from ecommerce_ner.bootstrapper import SilverAnnotationBootstrapper
 from ecommerce_ner.config import EntityTaxonomy, PipelineConfig
 from ecommerce_ner.data_loader import AmazonProductsLoader, ProductRecord
@@ -10,13 +15,16 @@ from ecommerce_ner.trainer import EcommerceNERTrainer
 
 __version__ = "0.1.0"
 __all__ = [
+    "ActiveLearningOrchestrator",
     "AmazonProductsLoader",
-    "ProductRecord",
-    "SilverAnnotationBootstrapper",
+    "annotations_to_docbin",
+    "CycleResult",
+    "EntityTaxonomy",
     "EcommerceNERModel",
     "EcommerceNERTrainer",
     "EcommercePredictor",
     "EmbeddingStore",
     "PipelineConfig",
-    "EntityTaxonomy",
+    "ProductRecord",
+    "SilverAnnotationBootstrapper",
 ]
