@@ -555,3 +555,146 @@ def test_active_learning_orchestrator_full_cycle_and_swap_logic(sample_product_r
 
 
 
+
+# ---------------------------------------------------------------------------
+# Active learning strategy tests (hybrid / BADGE / margin / committee)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def tiny_trained_model(sample_product_records, tmp_path):
+    """Train a tiny NER model on mock records and return (model, config, trainer)."""
+    config = PipelineConfig(
+        output_dir=tmp_path / "data",
+        models_dir=tmp_path / "models",
+        latest_model_dir=tmp_path / "models/ner_latest",
+        n_epochs=1,
+        retrain_epochs=1,
+    )
+    bootstrapper = SilverAnnotationBootstrapper(config=config)
+    trainer = EcommerceNERTrainer(config=config)
+    annotations = [a for a in (bootstrapper.annotate_record(r) for r in sample_product_records) if a]
+    model, _ = trainer.train(
+        train_data=annotations,
+        val_data=annotations,
+        n_epochs=1,
+        output_dir=config.latest_model_dir,
+    )
+    return model, config, trainer
+
+
+def test_badge_sampler(tiny_trained_model, sample_product_records):
+    """BADGE returns distinct, finite, ranked candidates without touching weights."""
+    import numpy as np
+    from ecommerce_ner.al_strategies import BadgeSampler
+
+    model, _, _ = tiny_trained_model
+    sampler = BadgeSampler(model)
+
+    # Gradient embedding is deterministic and non-trivial.
+    vec1, loss1, ents1 = sampler.gradient_embedding(sample_product_records[0].title)
+    vec2, loss2, _ = sampler.gradient_embedding(sample_product_records[0].title)
+    assert vec1 is not None and vec2 is not None
+    assert vec1.shape == vec2.shape and vec1.size > 0
+    assert np.allclose(vec1, vec2)
+    assert np.isfinite(vec1).all()
+    assert loss1 == loss2 and loss1 >= 0.0
+    assert isinstance(ents1, list)
+
+    # Weight values are unchanged by gradient capture (no finish_update).
+    weights_before = model.nlp.get_pipe("ner").model.to_bytes()
+    sampler.sample(sample_product_records, n_samples=3, random_state=7)
+    weights_after = model.nlp.get_pipe("ner").model.to_bytes()
+    assert weights_before == weights_after
+
+    # Gradients are not leaked between captures: a second capture of a
+    # different text equals the standalone capture (no accumulation).
+    vec_b1, _, _ = sampler.gradient_embedding(sample_product_records[1].title)
+    vec_b2, _, _ = sampler.gradient_embedding(sample_product_records[1].title)
+    assert np.allclose(vec_b1, vec_b2)
+
+    cands = sampler.sample(sample_product_records, n_samples=3, random_state=7)
+    assert len(cands) == 3
+    assert len({c.parent_asin for c in cands}) == 3
+    for c in cands:
+        assert 0.0 <= c.combined_priority <= 1.0
+        assert 0.0 <= c.uncertainty_score <= 1.0
+        assert 0.0 <= c.diversity_score <= 1.0
+    # Ranked highest-priority first.
+    priorities = [c.combined_priority for c in cands]
+    assert priorities == sorted(priorities, reverse=True)
+
+
+def test_margin_sampler(tiny_trained_model, sample_product_records):
+    """Margin sampling ranks candidates by beam-parse confidence gap."""
+    from ecommerce_ner.al_strategies import MarginSampler
+
+    model, _, _ = tiny_trained_model
+    sampler = MarginSampler(model, beam_width=6)
+
+    margin, ents = sampler.margin(sample_product_records[0].title)
+    assert 0.0 <= margin <= 1.0
+    assert isinstance(ents, list)
+
+    cands = sampler.sample(sample_product_records, n_samples=3)
+    assert len(cands) == 3
+    assert len({c.parent_asin for c in cands}) == 3
+    priorities = [c.combined_priority for c in cands]
+    assert priorities == sorted(priorities, reverse=True)
+
+
+def test_committee_sampler(tiny_trained_model, sample_product_records):
+    """Committee disagreement is 0 for identical models and in [0,1] generally."""
+    from ecommerce_ner.al_strategies import CommitteeSampler
+
+    model, _, _ = tiny_trained_model
+    self_sam = CommitteeSampler(model, model)
+
+    disc, _ = self_sam.disagreement(sample_product_records[0].title)
+    assert disc == 0.0
+
+    cands = self_sam.sample(sample_product_records, n_samples=3)
+    assert len(cands) == 3
+    assert all(c.combined_priority == 0.0 for c in cands)
+
+
+def test_sample_candidates_dispatch(tiny_trained_model, sample_product_records):
+    """sample_candidates dispatches to all four strategies and validates inputs."""
+    import pytest as _pt
+    from ecommerce_ner.al_strategies import sample_candidates
+
+    model, config, trainer = tiny_trained_model
+
+    with _pt.raises(ValueError):
+        sample_candidates("nope", model, sample_product_records, 2)
+
+    with _pt.raises(ValueError):
+        sample_candidates("committee", model, sample_product_records, 2)  # missing model_b
+
+    # Committee with a retrained second model.
+    human_feedback = [
+        {
+            "text": "Anker 737 Power Bank 24000mAh Portable Charger",
+            "entities": [[0, 5, "BRAND"], [10, 20, "PRODUCT_TYPE"]],
+        },
+        {
+            "text": "ESR Classic Hybrid Case for iPhone 14 Clear",
+            "entities": [[0, 3, "BRAND"], [4, 25, "PRODUCT_TYPE"]],
+        },
+    ]
+    model_b, _ = trainer.retrain(
+        new_annotations=human_feedback,
+        base_model_path=config.latest_model_dir,
+        historical_data=[],
+        replay_ratio=0.25,
+        n_epochs=1,
+        output_dir=config.latest_model_dir,
+    )
+    cands = sample_candidates("committee", model, sample_product_records, 3, model_b=model_b)
+    assert len(cands) == 3
+    assert all(0.0 <= c.combined_priority <= 1.0 for c in cands)
+
+    # Hybrid path (needs 768d embeddings, which the mock records have).
+    cands = sample_candidates("hybrid", model, sample_product_records, 3)
+    assert len(cands) == 3
+    assert all(c.embedding is not None for c in cands)

@@ -12,7 +12,9 @@ human-in-the-loop annotation Studio.
 - 5 entity labels: `BRAND`, `PRODUCT_TYPE`, `COMPATIBLE_DEVICE`, `MATERIAL`, `COLOR_ATTR`
 - Silver-label bootstrapping from regex patterns + the CSV's `brand` metadata column
 - Incremental retraining with an **exemplar replay buffer** (anti-catastrophic-forgetting)
-- Active learning = model uncertainty (beam parse + span coverage) × embedding diversity (K-Means / centroid distance)
+- Active learning: 4 interchangeable query strategies — `hybrid` (uncertainty × 768d
+  embedding diversity, the original), `badge` (BADGE diverse gradient embeddings),
+  `margin` (beam-parse top-1/top-2 gap), `committee` (2-model entity disagreement)
 
 ## 2. Environment & quick commands
 
@@ -23,6 +25,8 @@ pytest -v tests/                     # test_pipeline.py + test_web.py (all pass 
 ecommerce-ner --help                 # CLI entry point (pyproject [project.scripts])
 python examples/demo_pipeline.py     # end-to-end demo (trains a small model, ~minutes)
 ecommerce-ner studio --port 8000     # Web Studio → http://127.0.0.1:8000
+python examples/compare_al_strategies.py --pool-size 400 --n-samples 20
+                                           # side-by-side hybrid/badge/margin/committee comparison
 ```
 
 Key data facts:
@@ -63,13 +67,22 @@ ecommerce_ner/
 │                      #   diversity, weights 0.6/0.4, top-N) → ActiveLearningCandidate list
 ├── inference.py       # EcommercePredictor: extract_entities / predict_product /
 │                      #   predict_batch / format_for_web_annotator (Label-Studio-ish schema)
-├── active_learning.py # NEW (uncommitted): annotations_to_docbin() (JSON→.spacy, step 4),
+├── active_learning.py # annotations_to_docbin() (JSON→.spacy, step 4),
 │                      #   push_candidates_to_studio() (POST /api/candidates/refresh),
 │                      #   CycleResult dataclass, ActiveLearningOrchestrator.run_cycle()
 │                      #   (full 6-step cycle; steps 4-6 only if annotations provided)
+├── al_strategies.py   # Query strategies behind sample-active --strategy:
+│                      #   sample_candidates() dispatcher + AL_STRATEGIES registry;
+│                      #   BadgeSampler (NER gradient embeddings w.r.t. the final scoring
+│                      #     matrix, pseudo-label = model's own prediction, K-Means k=batch,
+│                      #     farthest-from-centroid per cluster), MarginSampler (beam top-1/-2
+│                      #     gap), CommitteeSampler (1 − entity F1 between two checkpoints),
+│                      #   hybrid = the original EmbeddingStore path. All return
+│                      #   ActiveLearningCandidate lists → queue JSON / Studio work unchanged.
 ├── cli.py             # argparse subcommands, Rich output: bootstrap, train, retrain,
-│                      #   evaluate, predict, sample-active, convert-annotations,
-│                      #   run-cycle, studio (+ web alias)
+│                      #   evaluate, predict, sample-active (--strategy hybrid|badge|margin|
+│                      #   committee, --model-b, --beam-width, --random-state),
+│                      #   convert-annotations, run-cycle, studio (+ web alias)
 └── web/
     ├── app.py         # FastAPI Studio. Global `state = StudioState()`: caches 1500 records
     │                  #   w/ embeddings at startup, loads ner_latest, thread locks,
@@ -78,9 +91,11 @@ ecommerce_ner/
     └── static/        # SPA: index.html + js/app.js (drag-highlight, hotkeys, queue tab,
                        #   playground, retrain polling) + css/style.css
 examples/demo_pipeline.py   # 7-step demo: load → bootstrap → train → eval → predict → AL sample → retrain
-tests/test_pipeline.py      # 12 tests incl. bootstrapper overlap/brand cleaning, beam
+tests/test_pipeline.py      # 16 tests incl. bootstrapper overlap/brand cleaning, beam
                             #   confidence, annotations_to_docbin, orchestrator cycle
-                            #   (pending + full + swap logic); tmp_path fixtures, mock embeddings
+                            #   (pending + full + swap logic), and the 4 AL strategies
+                            #   (badge determinism + weight invariance, margin, committee,
+                            #   dispatch); tmp_path fixtures, mock embeddings
 tests/test_web.py           # 7 FastAPI TestClient tests (stats, sample, annotate,
                             #   predict, candidates, index)
 docs/MODEL_EXTENSION_GUIDE.md  # How to upgrade base model, add labels, HF transformers,
@@ -97,8 +112,9 @@ products.csv ──AmazonProductsLoader.stream_records──▶ ProductRecord (t
         │
         ├─[train] EcommerceNERTrainer.train → models/ner_latest
         │
-        ├─[AL sample] EmbeddingStore.sample_active_learning_pool (needs a trained model)
+        ├─[AL sample] sample_candidates(strategy, ...) — hybrid|badge|margin|committee
         │     → data_processed/active_learning_queue.json
+        │     (compare: examples/compare_al_strategies.py → data_processed/al_queues/<name>.json)
         │
         ├─[annotate] Human labels via Studio (web) → data_processed/human_annotations.json
         │     (schema: {parent_asin, text, brand_hint, category, entities:[[s,e,label]...], action, timestamp})
@@ -152,6 +168,19 @@ model only if F1 delta ≥ min_f1_improvement** (saves retrained model over the 
 - **Active learning diversity**: `MiniBatchKMeans(n_clusters=n_samples)` then picks the member
   closest to each centroid; final diversity score = 1 − cosine(record, global centroid) of the
   whole store. Pre-filter pool is `min(3*n_samples, len)`.
+- **thinc 8.3 gradient API traps** (bit me in al_strategies.py — read before touching grads):
+  - `Model.get_gradients()` maps param id → **(param, grad) TUPLE**. Use `node.get_grad(name)`
+    for the grad array; `np.asarray(tuple)` silently stacks weights+grad into a (2,…) array.
+  - Gradients are only cleared as a side effect of `finish_update(sgd)` (the optimizer does
+    `gradient *= 0` in-place). Do forward+backward without finish_update and grads
+    ACCUMULATE across calls via `inc_grad` — zero them first (`_clear_grads` in
+    al_strategies.py).
+  - spaCy 3.8 `ParserStepModel` (created by `ner.model.begin_update(docs)`) carries a
+    hard-coded 0.1 state-vector dropout applied whenever `is_train=True`, regardless of the
+    pipeline drop config. al_strategies disables it per-stepwise
+    (`stepwise.attrs["dropout_rate"] = 0.0`) so gradient embeddings are deterministic.
+    `predict`/beam parse (is_train=False) are unaffected, which is why normal predictions
+    are deterministic.
 - **Studio startup side effects**: `StudioState.__init__` runs at import time of `web.app`
   (loads 1500 records + model). `/api/stats` has a hardcoded fallback `val_f1=0.9478` and
   `total_dataset_records=88046`.
@@ -177,14 +206,14 @@ model only if F1 delta ≥ min_f1_improvement** (saves retrained model over the 
 
 ## 8. Repo state (as of this doc)
 
-- Git: 3 commits on `main` (initial pipeline → Web Studio → docs guide).
-- **Uncommitted work** (WIP, tests pass): `active_learning.py` is a new untracked file;
-  modified: `__init__.py` (exports orchestrator/CycleResult/annotations_to_docbin),
-  `cli.py` (+`convert-annotations`, +`run-cycle` subcommands), `trainer.py` (save outside
-  select_pipes + reload best), `web/app.py`, `tests/test_pipeline.py` (+262 lines:
-  docbin converter & orchestrator tests), plus small `data_loader.py`/`embeddings.py` tweaks.
-  → If asked to "commit the work", it's the 6-step active-learning orchestrator feature.
+- Git history on `main` (no remote): initial pipeline → Web Studio → 6-step active-learning
+  orchestrator (CLI + Studio integration) → bugfixes (Studio startup crash, span-removal
+  index, DocBin tokenizer mismatch) → AGENTS.md → AL strategy comparison (al_strategies.py,
+  `--strategy` CLI flags, examples/compare_al_strategies.py, 4 strategy tests).
+- `data_processed/` additionally holds `al_queues/{hybrid|badge|margin|committee}.json`
+  (per-strategy sample queues from the comparison script).
 - Model versions on disk: 4× `ner_v_20260819_*` + `ner_latest` (baseline from demo run).
+- 22 tests, all passing.
 
 ## 9. Conventions
 

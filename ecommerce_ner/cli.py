@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from ecommerce_ner.active_learning import ActiveLearningOrchestrator, annotations_to_docbin
+from ecommerce_ner.al_strategies import AL_STRATEGIES, sample_candidates
 from ecommerce_ner.bootstrapper import SilverAnnotationBootstrapper
 from ecommerce_ner.config import PipelineConfig
 from ecommerce_ner.data_loader import AmazonProductsLoader
@@ -191,8 +192,13 @@ def cmd_predict(args):
 
 
 def cmd_sample_active(args):
-    """Sample candidate items for active learning using uncertainty & 768d embeddings."""
-    console.rule("[bold cyan]Active Learning Candidate Sampling")
+    """Sample candidate items for active learning.
+
+    Strategies: hybrid (uncertainty + 768d diversity), badge (diverse gradient
+    embeddings), margin (beam-parse confidence gap), committee (2-model
+    disagreement).
+    """
+    console.rule(f"[bold cyan]Active Learning Candidate Sampling (strategy: {args.strategy})")
     config = PipelineConfig()
     model_path = args.model or config.latest_model_dir
 
@@ -201,19 +207,51 @@ def cmd_sample_active(args):
         sys.exit(1)
 
     model = EcommerceNERModel.load(model_path, config=config)
+
+    model_b = None
+    if args.strategy == "committee":
+        if args.model_b:
+            model_b_path = Path(args.model_b)
+        else:
+            # Default: oldest versioned checkpoint next to the primary model.
+            versions = sorted(Path(model_path).parent.glob("ner_v_*"))
+            if not versions:
+                rprint("[bold red]Error:[/] committee strategy needs --model-b (no ner_v_* checkpoints found).")
+                sys.exit(1)
+            model_b_path = versions[0]
+        if not model_b_path.exists():
+            rprint(f"[bold red]Error:[/] Model B not found at {model_b_path}.")
+            sys.exit(1)
+        rprint(f"Committee members: A={model_path}  B={model_b_path}")
+        model_b = EcommerceNERModel.load(str(model_b_path), config=config)
+
+    # Only the hybrid strategy needs the 768d embeddings.
+    needs_embeddings = args.strategy == "hybrid"
     loader = AmazonProductsLoader(args.csv)
 
-    with console.status(f"[bold green]Loading records and 768d embeddings from {args.csv}..."):
-        records = loader.load_batch(n_samples=args.pool_size, load_embeddings=True)
+    with console.status(f"[bold green]Loading records from {args.csv}..."):
+        records = loader.load_batch(n_samples=args.pool_size, load_embeddings=needs_embeddings)
 
-    emb_store = EmbeddingStore(records)
+    strategy_kwargs = {}
+    if args.strategy == "hybrid":
+        strategy_kwargs = {
+            "uncertainty_weight": args.uncertainty_weight,
+            "diversity_weight": args.diversity_weight,
+        }
+    elif args.strategy == "badge":
+        strategy_kwargs = {"random_state": args.random_state}
+    elif args.strategy == "margin":
+        strategy_kwargs = {"beam_width": args.beam_width}
 
-    with console.status("[bold green]Running uncertainty & embedding diversity ranking..."):
-        candidates = emb_store.sample_active_learning_pool(
+    with console.status(f"[bold green]Running {args.strategy} strategy..."):
+        candidates = sample_candidates(
+            args.strategy,
             model=model,
+            records=records,
             n_samples=args.n_samples,
-            uncertainty_weight=args.uncertainty_weight,
-            diversity_weight=args.diversity_weight,
+            model_b=model_b,
+            config=config,
+            **strategy_kwargs,
         )
 
     out_file = Path(args.output)
@@ -437,8 +475,13 @@ def main():
     p_active.add_argument("--model", help="Model directory")
     p_active.add_argument("--pool-size", type=int, default=500, help="Initial candidate pool size to load")
     p_active.add_argument("--n-samples", type=int, default=30, help="Number of items to sample for labeling")
-    p_active.add_argument("--uncertainty-weight", type=float, default=0.6, help="Weight for uncertainty")
-    p_active.add_argument("--diversity-weight", type=float, default=0.4, help="Weight for embedding diversity")
+    p_active.add_argument("--strategy", choices=list(AL_STRATEGIES), default="hybrid",
+                          help="Query strategy: hybrid (uncertainty+diversity), badge (gradient embeddings), margin (beam gap), committee (2-model disagreement)")
+    p_active.add_argument("--model-b", help="Second checkpoint for the committee strategy (default: oldest ner_v_* next to the model)")
+    p_active.add_argument("--beam-width", type=int, default=8, help="Beam width for the margin strategy")
+    p_active.add_argument("--random-state", type=int, default=42, help="RNG seed for BADGE K-Means")
+    p_active.add_argument("--uncertainty-weight", type=float, default=0.6, help="Weight for uncertainty (hybrid strategy)")
+    p_active.add_argument("--diversity-weight", type=float, default=0.4, help="Weight for embedding diversity (hybrid strategy)")
     p_active.add_argument("--output", default="data_processed/active_learning_queue.json", help="Export file")
     p_active.set_defaults(func=cmd_sample_active)
 
