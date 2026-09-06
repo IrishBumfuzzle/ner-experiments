@@ -62,7 +62,11 @@ def annotations_to_docbin(
         annotations: Either a list of annotation dicts, or a path to a JSON file.
         output_path:  Destination ``.spacy`` file path.
         nlp:          Optional spaCy Language object to use for tokenisation.
-                      Defaults to ``spacy.blank("en")``.
+                      Defaults to ``spacy.blank("en")``.  Pass the ``nlp`` of the
+                      model that will train on this DocBin — gold docs must be
+                      tokenized identically to pred docs, or NER trains on
+                      misaligned spans (only safe to omit when the model uses
+                      the stock English tokenizer).
 
     Returns:
         Path to the written ``.spacy`` file.
@@ -442,20 +446,34 @@ class ActiveLearningOrchestrator:
                 docbin_path=str(docbin_output),
             )
 
+        # Load the base model once: the DocBin converter must tokenize gold docs
+        # with the SAME tokenizer as the model that will consume them (otherwise
+        # pred/gold tokenization diverges inside spaCy Examples and NER trains on
+        # misaligned spans). The same instance is reused for the pre-retrain eval.
+        baseline_model: Optional[EcommerceNERModel] = None
+        if model_path.exists():
+            try:
+                baseline_model = EcommerceNERModel.load(model_path, config=cfg)
+            except Exception as exc:
+                logger.warning(f"[AL Cycle] Could not load base model from {model_path}: {exc}")
+
         # ------------------------------------------------------------------
         # Step 4: Convert JSON annotations → DocBin
         # ------------------------------------------------------------------
         logger.info("[AL Cycle] Step 4 — Converting annotations to DocBin")
-        annotations_to_docbin(annotations, output_path=docbin_output)
+        annotations_to_docbin(
+            annotations,
+            output_path=docbin_output,
+            nlp=baseline_model.nlp if baseline_model is not None else None,
+        )
 
         # ------------------------------------------------------------------
         # Step 5: Evaluate pre-retrain baseline F1
         # ------------------------------------------------------------------
         test_path = cfg.output_dir / "test.spacy"
         pre_f1 = 0.0
-        if test_path.exists() and model_path.exists():
+        if test_path.exists() and baseline_model is not None:
             try:
-                baseline_model = EcommerceNERModel.load(model_path, config=cfg)
                 pre_metrics = self._trainer.evaluate(baseline_model, test_path)
                 pre_f1 = pre_metrics["ents_f"]
                 logger.info(f"[AL Cycle] Pre-retrain test F1: {pre_f1:.4f}")

@@ -101,9 +101,12 @@ class StudioState:
             except Exception as e:
                 logger.warning(f"Failed to load latest model from {latest_path}: {e}")
                 self.model = EcommerceNERModel.create_from_base(self.config.base_spacy_model, config=self.config)
-                self.predictor = EcommercePredictor(latest_path, config=self.config)
+                # Do NOT rebuild the Predictor here: it would retry spacy.load() on the
+                # same broken path and raise again, crashing Studio startup.
+                self.predictor = None
         else:
             self.model = EcommerceNERModel.create_from_base(self.config.base_spacy_model, config=self.config)
+            self.predictor = None
 
     def load_human_annotations(self) -> List[Dict[str, Any]]:
         """Load completed human annotations list."""

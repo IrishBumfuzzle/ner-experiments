@@ -162,8 +162,12 @@ function renderCanvas() {
   const text = currentSample.title;
   const canvas = document.getElementById('annotation-canvas');
 
-  // Sort spans by start offset ascending
-  const sortedSpans = [...currentSpans].sort((a, b) => a.start - b.start);
+  // Sort spans by start offset ascending, but keep the ORIGINAL array index
+  // so removeSpan() splices the right entry even when currentSpans is unsorted
+  // (e.g. after the user drag-selects a span earlier than existing ones).
+  const sortedSpans = currentSpans
+    .map((span, origIdx) => ({ ...span, _origIdx: origIdx }))
+    .sort((a, b) => a.start - b.start);
 
   let html = '';
   let cursor = 0;
@@ -175,7 +179,7 @@ function renderCanvas() {
     }
     const spanText = escapeHtml(text.slice(span.start, span.end));
     const scoreBadge = span.score ? ` title="Confidence: ${(span.score * 100).toFixed(0)}%"` : '';
-    html += `<span class="entity-mark" data-label="${span.label}" data-index="${i}" onclick="removeSpan(${i})"${scoreBadge}>`
+    html += `<span class="entity-mark" data-label="${span.label}" data-index="${span._origIdx}" onclick="removeSpan(${span._origIdx})"${scoreBadge}>`
           + `${spanText}`
           + `<span class="entity-type-badge">${span.label}</span>`
           + `<span class="entity-remove-btn">&times;</span>`
