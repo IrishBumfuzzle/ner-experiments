@@ -736,3 +736,31 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* LLM Judge verdict panel */
+.judge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+
+.judge-span {
+  color: var(--text-primary);
+}
+
+.judge-span em {
+  color: var(--text-muted);
+  font-style: normal;
+  font-size: 11px;
+}
+
+.judge-note {
+  flex-basis: 100%;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}

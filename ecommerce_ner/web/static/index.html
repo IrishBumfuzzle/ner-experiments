@@ -154,6 +154,16 @@
               <div style="font-size: 12px; color: var(--text-muted);">No vector neighbors available</div>
             </div>
           </div>
+
+          <!-- LLM Judge verdicts (review-queue items from `ecommerce-ner triage`) -->
+          <div class="glass-card" id="judge-card" style="display: none;">
+            <div class="card-header">
+              <div class="card-title" style="font-size: 14px;">
+                <span>⚖️</span> LLM Judge Verdict
+              </div>
+            </div>
+            <div id="judge-verdicts"></div>
+          </div>
         </div>
 
       </div>
@@ -205,7 +215,7 @@
             </div>
             <div>
               <label class="info-label" for="input-replay-ratio">Replay Buffer Ratio</label>
-              <input type="number" id="input-replay-ratio" class="playground-input" style="min-height: 42px;" value="0.25" min="0" max="0.8" step="0.05">
+              <input type="number" id="input-replay-ratio" class="playground-input" style="min-height: 42px;" value="0.8" min="0" max="0.9" step="0.05">
             </div>
           </div>
 

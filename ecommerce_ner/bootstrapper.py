@@ -112,6 +112,23 @@ class SilverAnnotationBootstrapper:
         attrs_pattern = r"\b(?:" + "|".join(re.escape(a) for a in sorted(color_attrs, key=len, reverse=True)) + r")\b"
         self.color_attr_regex = re.compile(attrs_pattern, re.IGNORECASE)
 
+        # Technical specs (extended taxonomy only): a number with a unit, an
+        # ingress rating or a wireless-standard version. Single-letter / word-like
+        # units (in, A, m, g, K, V, W) must be attached to the number ("20W",
+        # not "2 in 1" / "Pack of 2 A Batteries"), and "<n>in" must not be
+        # followed by "-<digit>" ("2in-1").
+        units = (r"mAh|Wh|kW|GB|TB|MB|Hz|kHz|MHz|GHz|mm|cm|inch(?:es)?|ft|feet|oz|lbs?|kg"
+                 r"|Mbps|Gbps|dB|nits|°C|°F")
+        attached_units = r"W|V|A|m|g|K|in(?!-\d)"
+        self.spec_regex = re.compile(
+            r"(?<![\w.])\d+(?:[.,]\d+)?\s?(?:-\s?)?(?:" + units + r")(?![\w])"
+            r"|(?<![\w.])\d+(?:[.,]\d+)?(?:" + attached_units + r")(?![\w])"
+            r"|\d+(?:\.\d+)?(?:\s?\"|\s?-inch)"
+            r"|\bIP[4-6X][0-9X]\b"
+            r"|\b(?:Bluetooth|BT|Wi-?Fi|PD|QC|USB)\s?\d(?:\.\d)?\b",
+            re.IGNORECASE,
+        )
+
     def extract_spans(self, text: str, brand_hint: Optional[str] = None) -> List[Tuple[int, int, str]]:
         """Extract candidate entity spans from text and resolve overlapping spans."""
         raw_spans: List[Tuple[int, int, str, int]] = []  # (start, end, label, priority)
@@ -153,6 +170,11 @@ class SilverAnnotationBootstrapper:
         for match in self.color_attr_regex.finditer(text):
             raw_spans.append((match.start(), match.end(), self.taxonomy.COLOR_ATTR, 5))
 
+        # 7. Technical specs (extended taxonomy only)
+        if getattr(self.taxonomy, "extended", False):
+            for match in self.spec_regex.finditer(text):
+                raw_spans.append((match.start(), match.end(), self.taxonomy.TECH_SPEC, 4))
+
         return self._resolve_overlaps(raw_spans)
 
     def _resolve_overlaps(self, raw_spans: List[Tuple[int, int, str, int]]) -> List[Tuple[int, int, str]]:
@@ -181,9 +203,16 @@ class SilverAnnotationBootstrapper:
         resolved.sort(key=lambda x: x[0])
         return resolved
 
-    def annotate_record(self, record: ProductRecord) -> Optional[Dict[str, Union[str, Dict]]]:
-        """Generate silver annotation dictionary for a single product record."""
-        text = record.title.strip()
+    def annotate_record(
+        self, record: ProductRecord, text_field: Optional[str] = None
+    ) -> Optional[Dict[str, Union[str, Dict]]]:
+        """Generate silver annotation dictionary for a single product record.
+
+        ``text_field`` ("title" | "full", default ``config.text_field``) picks the
+        text: the title, or title | features | description.
+        """
+        text_field = text_field or getattr(self.config, "text_field", "title")
+        text = (record.full_text if text_field == "full" else record.title).strip()
         if not text:
             return None
 
@@ -221,6 +250,7 @@ class SilverAnnotationBootstrapper:
         loader: AmazonProductsLoader,
         limit: int = 5000,
         output_dir: Optional[Union[str, Path]] = None,
+        text_field: Optional[str] = None,
     ) -> Dict[str, Union[DocBin, List[Dict]]]:
         """Generate train, val, and test DocBins and save to disk."""
         import random
@@ -231,7 +261,7 @@ class SilverAnnotationBootstrapper:
         annotated_examples: List[Dict] = []
 
         for r in records:
-            ann = self.annotate_record(r)
+            ann = self.annotate_record(r, text_field=text_field)
             if ann and ann["entities"]:
                 annotated_examples.append(ann)
 

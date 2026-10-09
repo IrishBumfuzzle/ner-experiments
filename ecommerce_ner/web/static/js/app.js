@@ -127,6 +127,7 @@ async function loadNextSample(asin = null) {
 
     // Populate 768d nearest neighbors
     renderSimilarProducts(currentSample.similar_products || []);
+    renderJudgeVerdicts(currentSample.judge);
 
     // Load suggested spans
     currentSpans = [...(currentSample.suggested_spans || [])];
@@ -154,6 +155,62 @@ function renderSimilarProducts(products) {
       </div>
     </div>
   `).join('');
+}
+
+// Render the LLM Judge's per-span verdicts (review-queue items only)
+const VERDICT_STYLE = {
+  correct: ['✔', '#6EE7B7'], wrong_label: ['⇄', '#FBBF24'], wrong_boundary: ['↔', '#FBBF24'],
+  not_entity: ['✘', '#F87171'], unjudged: ['?', 'var(--text-muted)'],
+};
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+function renderJudgeVerdicts(judge) {
+  const card = document.getElementById('judge-card');
+  const container = document.getElementById('judge-verdicts');
+  if (!card || !container) return;
+  if (!judge) {
+    card.style.display = 'none';
+    return;
+  }
+  card.style.display = '';
+  if (judge.error) {
+    container.innerHTML = `<div class="judge-note">Judge call failed: ${escapeHtml(judge.error)}</div>`;
+    return;
+  }
+  const rows = (judge.verdicts || []).map(v => {
+    const [icon, color] = VERDICT_STYLE[v.verdict] || VERDICT_STYLE.unjudged;
+    let fix = '';
+    if (v.verdict === 'wrong_label' && v.suggested_label) fix = ` → ${escapeHtml(v.suggested_label)}`;
+    if (v.verdict === 'wrong_boundary') fix = ` → "${escapeHtml(v.suggested_text || '')}" ${escapeHtml(v.suggested_label || v.label)}`;
+    return `<div class="judge-row">
+        <span style="color:${color}">${icon}</span>
+        <span class="judge-span">"${escapeHtml(v.text)}" <em>${escapeHtml(v.label)}</em>${fix}</span>
+        ${v.rationale ? `<div class="judge-note">${escapeHtml(v.rationale)}</div>` : ''}
+      </div>`;
+  });
+  const missing = (judge.missing || []).map(m =>
+    `<div class="judge-row"><span style="color:#93C5FD">＋</span>
+       <span class="judge-span">missing "${escapeHtml(m.text)}" <em>${escapeHtml(m.label)}</em></span></div>`);
+  container.innerHTML = [
+    `<div class="judge-note">${judge.agrees ? 'Judge agrees with the NER output.' : 'Judge disputes the NER output.'}
+       ${judge.model ? `(${escapeHtml(judge.model)})` : ''}</div>`,
+    ...rows, ...missing,
+    (judge.suggested_entities || []).length ?
+      '<button class="btn btn-secondary" style="margin-top:8px" onclick="acceptJudgeSuggestions()">Apply Judge fixes</button>' : '',
+  ].join('');
+}
+
+// Replace the canvas spans with the Judge's corrected entity set
+function acceptJudgeSuggestions() {
+  const judge = currentSample && currentSample.judge;
+  if (!judge || !judge.suggested_entities) return;
+  const text = currentSample.title || '';
+  currentSpans = judge.suggested_entities.map(([start, end, label]) => ({start, end, label, text: text.slice(start, end)}));
+  renderCanvas();
+  showToast('Applied Judge fixes — review before saving');
 }
 
 // Render Annotation Canvas with Highlighted Spans
@@ -273,6 +330,7 @@ async function submitAnnotation(action = 'approved') {
     category: currentSample.category,
     spans: currentSpans,
     action: action,
+    purpose: currentSample.purpose || null,
   };
 
   try {
@@ -363,7 +421,8 @@ async function refreshActiveQueue() {
 // Start Incremental Retraining
 async function startRetraining() {
   const epochs = parseInt(document.getElementById('input-retrain-epochs').value, 10) || 6;
-  const replayRatio = parseFloat(document.getElementById('input-replay-ratio').value) || 0.25;
+  const replayInput = parseFloat(document.getElementById('input-replay-ratio').value);
+  const replayRatio = Number.isFinite(replayInput) ? replayInput : 0.8;
   const learnRate = parseFloat(document.getElementById('input-learn-rate').value) || 0.0005;
 
   const btn = document.getElementById('btn-trigger-retrain');

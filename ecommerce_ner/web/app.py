@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ecommerce_ner.active_learning import drop_heldout, filter_trainable
 from ecommerce_ner.config import PipelineConfig
 from ecommerce_ner.data_loader import AmazonProductsLoader, ProductRecord
 from ecommerce_ner.embeddings import EmbeddingStore
@@ -165,6 +166,7 @@ class AnnotationSubmission(BaseModel):
     category: Optional[str] = ""
     spans: List[AnnotationSpan]
     action: str = Field(default="approved", description="approved | corrected | skipped")
+    purpose: Optional[str] = Field(default=None, description="e.g. double_label_agreement (never trained on)")
 
 
 class PredictRequest(BaseModel):
@@ -174,7 +176,7 @@ class PredictRequest(BaseModel):
 
 class RetrainRequest(BaseModel):
     epochs: int = Field(default=6, ge=1, le=50)
-    replay_ratio: float = Field(default=0.25, ge=0.0, le=0.9)
+    replay_ratio: float = Field(default=0.8, ge=0.0, le=0.9)
     learn_rate: float = Field(default=0.0005, gt=0.0)
 
 
@@ -218,30 +220,42 @@ def get_stats():
 def get_next_sample(asin: Optional[str] = None):
     """Get the next product sample to annotate with pre-extracted entity suggestions."""
     target_record: Optional[ProductRecord] = None
+    queue_item: Optional[Dict[str, Any]] = None
+
+    queue: List[Dict[str, Any]] = []
+    if state.active_queue_file.exists():
+        try:
+            with open(state.active_queue_file, "r", encoding="utf-8") as f:
+                queue = json.load(f)
+        except Exception:
+            queue = []
+
+    def from_queue(cand: Dict[str, Any]) -> ProductRecord:
+        # Queue items (e.g. the triage review queue) may come from anywhere in the
+        # catalogue, not only the records cached at startup.
+        for r in state.cached_records:
+            if r.parent_asin == cand.get("parent_asin"):
+                return r
+        return ProductRecord(parent_asin=cand.get("parent_asin", ""), title=cand.get("text", ""),
+                             brand=cand.get("brand_hint", ""), main_category=cand.get("category", ""))
 
     if asin:
         for r in state.cached_records:
             if r.parent_asin == asin:
                 target_record = r
                 break
+        queue_item = next((c for c in queue if c.get("parent_asin") == asin), None)
+        if target_record is None and queue_item is not None:
+            target_record = from_queue(queue_item)
 
     if target_record is None:
-        # Check active learning queue first
-        if state.active_queue_file.exists():
-            try:
-                with open(state.active_queue_file, "r", encoding="utf-8") as f:
-                    queue = json.load(f)
-                human_annos = {a.get("parent_asin") for a in state.load_human_annotations()}
-                for cand in queue:
-                    if cand.get("parent_asin") not in human_annos:
-                        for r in state.cached_records:
-                            if r.parent_asin == cand.get("parent_asin"):
-                                target_record = r
-                                break
-                        if target_record:
-                            break
-            except Exception:
-                pass
+        # Active learning queue first
+        human_annos = {a.get("parent_asin") for a in state.load_human_annotations()}
+        for cand in queue:
+            if cand.get("parent_asin") not in human_annos and cand.get("text"):
+                queue_item = cand
+                target_record = from_queue(cand)
+                break
 
     if target_record is None and state.cached_records:
         import random
@@ -250,8 +264,10 @@ def get_next_sample(asin: Optional[str] = None):
     if target_record is None:
         raise HTTPException(status_code=404, detail="No product records available")
 
-    # Run model prediction on target text
-    pred_res = state.model.predict_entities(target_record.title, beam_width=4)
+    # Run model prediction on target text (not for double-labelling agreement
+    # items: the second annotator must label without seeing a pre-annotation)
+    independent = (queue_item or {}).get("purpose") == "double_label_agreement"
+    pred_res = {"entities": []} if independent else state.model.predict_entities(target_record.title, beam_width=4)
     suggested_spans = []
     for ent in pred_res["entities"]:
         suggested_spans.append({
@@ -285,6 +301,9 @@ def get_next_sample(asin: Optional[str] = None):
         "suggested_spans": suggested_spans,
         "available_labels": state.config.taxonomy.all_labels,
         "similar_products": similar_products,
+        # LLM Judge verdicts attached by `ecommerce-ner triage` (review queue), if any.
+        "judge": (queue_item or {}).get("judge"),
+        "purpose": (queue_item or {}).get("purpose"),
     }
 
 
@@ -350,6 +369,18 @@ def refresh_active_learning_candidates(n_samples: int = 30):
     return {"status": "refreshed", "count": len(export_data)}
 
 
+def _queue_purpose(asin: Optional[str]) -> Optional[str]:
+    """``purpose`` of the active-queue item with this ASIN (server-side fallback for the client)."""
+    if not asin or not state.active_queue_file.exists():
+        return None
+    try:
+        with open(state.active_queue_file, "r", encoding="utf-8") as f:
+            queue = json.load(f)
+    except Exception:
+        return None
+    return next((c.get("purpose") for c in queue if c.get("parent_asin") == asin and c.get("purpose")), None)
+
+
 @app.post("/api/annotate")
 def submit_annotation(payload: AnnotationSubmission):
     """Submit a verified/corrected annotation."""
@@ -366,6 +397,9 @@ def submit_annotation(payload: AnnotationSubmission):
         "entities": entities,
         "action": payload.action,
     }
+    purpose = payload.purpose or _queue_purpose(payload.parent_asin)
+    if purpose:
+        record["purpose"] = purpose  # agreement labels are kept out of training (filter_trainable)
 
     total_count = state.save_human_annotation(record)
     return {
@@ -392,13 +426,15 @@ def run_retraining_worker(req: RetrainRequest):
 
         try:
             trainer = EcommerceNERTrainer(config=state.config)
-            human_annos = state.load_human_annotations()
+            human_annos = drop_heldout(filter_trainable(state.load_human_annotations()), state.config.output_dir)
 
             if not human_annos:
-                raise ValueError("No human annotations found to retrain on.")
+                raise ValueError("No approved/corrected human annotations found to retrain on.")
 
-            # Validation split
-            val_path = state.config.output_dir / "dev.spacy"
+            # Validation split: gold dev when it exists, else silver dev
+            val_path = state.config.output_dir / "gold" / "gold_dev.spacy"
+            if not val_path.exists():
+                val_path = state.config.output_dir / "dev.spacy"
 
             model, res = trainer.retrain(
                 new_annotations=human_annos,

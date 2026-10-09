@@ -127,9 +127,16 @@ class EcommerceNERTrainer:
         dropout: Optional[float] = None,
         learn_rate: Optional[float] = None,
         output_dir: Optional[Union[str, Path]] = None,
+        seed: Optional[int] = None,
     ) -> Tuple[EcommerceNERModel, Dict[str, Any]]:
-        """Train a baseline spaCy NER model from scratch or base model."""
+        """Train a baseline spaCy NER model from scratch or base model.
+
+        ``seed`` (default ``config.random_seed``) seeds python / numpy / thinc via
+        ``spacy.util.fix_random_seed`` so dropout -- and hence the trained model --
+        is reproducible.
+        """
         cfg = self.config
+        spacy.util.fix_random_seed(cfg.random_seed if seed is None else seed)
         n_epochs = n_epochs or cfg.n_epochs
         dropout = dropout or cfg.dropout
         learn_rate = learn_rate or cfg.learn_rate
@@ -235,12 +242,15 @@ class EcommerceNERTrainer:
         learn_rate: Optional[float] = None,
         dropout: Optional[float] = None,
         output_dir: Optional[Union[str, Path]] = None,
+        seed: Optional[int] = None,
     ) -> Tuple[EcommerceNERModel, Dict[str, Any]]:
         """Incrementally retrain existing model on new human/active learning annotations.
 
         Uses Exemplar Replay Buffer to mix previous annotations and avoid catastrophic forgetting.
+        ``seed`` (default ``config.random_seed``) makes the replay sample and dropout reproducible.
         """
         cfg = self.config
+        spacy.util.fix_random_seed(cfg.random_seed if seed is None else seed)
         replay_ratio = replay_ratio if replay_ratio is not None else cfg.replay_ratio
         n_epochs = n_epochs or cfg.retrain_epochs
         learn_rate = learn_rate or cfg.retrain_learn_rate
@@ -267,15 +277,28 @@ class EcommerceNERTrainer:
         combined_examples: List[Example] = list(new_examples)
         historical_examples: List[Example] = []
 
-        if historical_data is None and (cfg.output_dir / "silver_annotations_train.json").exists():
-            historical_data = cfg.output_dir / "silver_annotations_train.json"
+        if historical_data is None:
+            # Replay from gold once it exists, else from the silver bootstrap set.
+            for candidate in (cfg.output_dir / "gold" / "gold_train.json",
+                              cfg.output_dir / "silver_annotations_train.json"):
+                if candidate.exists():
+                    historical_data = candidate
+                    logger.info(f"Replay buffer source: {candidate}")
+                    break
 
         if historical_data is not None:
             historical_examples = self._prepare_examples(nlp, historical_data)
 
+        n_replay_nominal = 0
         if historical_examples and replay_ratio > 0:
-            n_replay = int(len(new_examples) * (replay_ratio / (1.0 - min(replay_ratio, 0.9))))
-            n_replay = min(n_replay, len(historical_examples))
+            n_replay_nominal = int(len(new_examples) * (replay_ratio / (1.0 - min(replay_ratio, 0.9))))
+            n_replay = min(n_replay_nominal, len(historical_examples))
+            if n_replay < n_replay_nominal:
+                logger.info(
+                    f"Exemplar Replay: only {len(historical_examples)} historical examples for a nominal "
+                    f"{n_replay_nominal}; realised old share {n_replay / (n_replay + len(new_examples)):.3f} "
+                    f"< replay_ratio {replay_ratio}."
+                )
             if n_replay > 0:
                 sampled_history = random.sample(historical_examples, n_replay)
                 combined_examples.extend(sampled_history)
@@ -372,6 +395,12 @@ class EcommerceNERTrainer:
             "best_f1": best_f1,
             "new_samples": len(new_examples),
             "total_training_samples": len(combined_examples),
+            # Replay actually mixed in: capped by the history size, so the realised old share can be
+            # below the nominal replay_ratio (e.g. early active-learning rounds).
+            "replay_ratio": replay_ratio,
+            "replay_samples": len(combined_examples) - len(new_examples),
+            "replay_samples_nominal": n_replay_nominal,
+            "replay_share": round((len(combined_examples) - len(new_examples)) / len(combined_examples), 4),
             "history": history,
         }
         return model, retrain_result

@@ -7,15 +7,23 @@ from typing import List, Optional
 
 @dataclass
 class EntityTaxonomy:
-    """Standard entity types for e-commerce NER."""
+    """Standard entity types for e-commerce NER.
+
+    ``extended=True`` adds ``TECH_SPEC`` (capacities, power, sizes, storage,
+    connectivity and ingress ratings: "24000mAh", "20W", "6.1 inch", "IP68").
+    It is opt-in: the LLM gold set and every existing model use the 5 base
+    labels, and product categories are covered by PRODUCT_TYPE.
+    """
     BRAND: str = "BRAND"
     PRODUCT_TYPE: str = "PRODUCT_TYPE"
     COMPATIBLE_DEVICE: str = "COMPATIBLE_DEVICE"
     MATERIAL: str = "MATERIAL"
     COLOR_ATTR: str = "COLOR_ATTR"
+    TECH_SPEC: str = "TECH_SPEC"
+    extended: bool = False
 
     @property
-    def all_labels(self) -> List[str]:
+    def base_labels(self) -> List[str]:
         return [
             self.BRAND,
             self.PRODUCT_TYPE,
@@ -23,6 +31,10 @@ class EntityTaxonomy:
             self.MATERIAL,
             self.COLOR_ATTR,
         ]
+
+    @property
+    def all_labels(self) -> List[str]:
+        return self.base_labels + ([self.TECH_SPEC] if self.extended else [])
 
 
 @dataclass
@@ -51,13 +63,17 @@ class PipelineConfig:
     patience: int = 4
 
     # Incremental retraining & anti-forgetting replay buffer
-    replay_ratio: float = 0.25  # Proportion of historical samples to mix with new human feedback
+    replay_ratio: float = 0.8  # Old share of each retraining mix (0.8 = 20/80 new/old; study Level 2 finding)
     retrain_epochs: int = 8
     retrain_learn_rate: float = 0.0005
     retrain_dropout: float = 0.15
 
     # Embedding settings
     embedding_dim: int = 768
+
+    # Text the pipeline reads per product: "title", or "full" = title |
+    # features | description (ProductRecord.full_text)
+    text_field: str = "title"
 
     # Taxonomy
     taxonomy: EntityTaxonomy = field(default_factory=EntityTaxonomy)

@@ -86,3 +86,32 @@ def test_active_learning_candidates(client):
     assert response.status_code == 200
     data = response.json()
     assert isinstance(data, list)
+
+
+def test_sample_next_serves_review_queue_item_with_judge(client, tmp_path, monkeypatch):
+    """A triage review-queue item outside the cached records is served with its Judge verdicts."""
+    queue_file = tmp_path / "queue.json"
+    item = {
+        "parent_asin": "REVIEW_ONLY_ASIN", "text": "Spigen Case for iPhone 14, Black", "brand_hint": "Spigen",
+        "category": "Cell Phones & Accessories", "model_predictions": [],
+        "judge": {"agrees": False, "error": None, "model": "mock",
+                  "verdicts": [{"start": 0, "end": 6, "label": "MATERIAL", "text": "Spigen", "verdict": "wrong_label",
+                                "suggested_label": "BRAND", "suggested_text": None, "rationale": "a brand"}],
+                  "missing": [], "suggested_entities": [[0, 6, "BRAND"]]},
+    }
+    queue_file.write_text(json.dumps([item]))
+    monkeypatch.setattr(state, "active_queue_file", queue_file)
+    data = client.get("/api/sample/next?asin=REVIEW_ONLY_ASIN").json()
+    assert data["parent_asin"] == "REVIEW_ONLY_ASIN" and data["title"] == item["text"]
+    assert data["judge"]["suggested_entities"] == [[0, 6, "BRAND"]]
+    assert client.get("/api/sample/next").json()["judge"] is not None  # queue-first fallback
+
+
+def test_agreement_items_have_no_pre_annotation(client, tmp_path, monkeypatch):
+    queue_file = tmp_path / "queue.json"
+    queue_file.write_text(json.dumps([{"parent_asin": "AGREE_1", "text": "Spigen Case for iPhone 14",
+                                       "brand_hint": "Spigen", "category": "", "model_predictions": [],
+                                       "purpose": "double_label_agreement"}]))
+    monkeypatch.setattr(state, "active_queue_file", queue_file)
+    data = client.get("/api/sample/next?asin=AGREE_1").json()
+    assert data["suggested_spans"] == []
