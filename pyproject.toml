@@ -24,9 +24,19 @@ dependencies = [
 dev = [
     "pytest>=7.4.0",
 ]
+# BADGE-vs-random-at-scale study (docs/superpowers/specs/2026-10-16-badge-vs-random-at-scale-design.md):
+# torch does the GPU k-means++ picking, scipy the paired tests, matplotlib the report plots.
+scale = [
+    "torch",
+    "scipy",
+    "matplotlib",
+]
 
 [project.scripts]
 ecommerce-ner = "ecommerce_ner.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ecommerce_ner*"]   # the repo root also holds models/, configs/, experiments/, data_processed/
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

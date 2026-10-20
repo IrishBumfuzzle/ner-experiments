@@ -643,6 +643,10 @@ EXPERIMENT_RUNNERS = {
     "level2": ("level2_samplers.py", []),
     "level2-tune": ("tune_level2.py", []),
     "level3": ("level3_systems.py", []),
+    # BADGE vs random at scale (docs/superpowers/specs/2026-10-16-badge-vs-random-at-scale-design.md)
+    "scale-prep": ("scale_prep.py", []),                 # fetch | split | inputs | finalize | check-annotator
+    "badge-scale": ("badge_scale.py", []),               # run | timing | learning-curve
+    "badge-scale-report": ("badge_scale_report.py", []),
 }
 
 
@@ -815,7 +819,8 @@ def main():
 
     # experiment runners (study Levels 1-3)
     p_exp = subparsers.add_parser(
-        "experiment", help="Run a study runner: level1 (online LTR vs bandits), level2 (AL samplers), level3 (systems)")
+        "experiment", help="Run a study runner: level1 (online LTR vs bandits), level2 (AL samplers), level3 (systems), "
+                           "scale-prep / badge-scale / badge-scale-report (BADGE vs random at scale)")
     p_exp.add_argument("level", choices=list(EXPERIMENT_RUNNERS))
     p_exp.add_argument("runner_args", nargs=argparse.REMAINDER, help="Arguments passed to the runner (see its --help)")
     p_exp.set_defaults(func=cmd_experiment)
