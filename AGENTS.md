@@ -190,6 +190,26 @@ tests/test_study.py, test_online_ltr.py, test_ranking_bandits.py, test_llm_compo
       test_level1_extra.py, test_audit_fixes{,_prod,_study}.py (regression tests of the Oct 2026 audit)
 ```
 
+BADGE-vs-random-at-scale study (Oct 2026; design `docs/superpowers/specs/2026-10-16-badge-vs-random-at-scale-design.md`,
+plan `docs/superpowers/plans/2026-10-16-badge-vs-random-at-scale.md`, see section 10):
+
+```
+ecommerce_ner/scale_data.py    # fetch (streamed, Range-resumable raw HF metadata -> slim JSONL), dedupe, strata
+                               #   (level 2 categories[1] + level 3 categories[1]>[2], rare -> fallback / "other",
+                               #   "uncategorised"), test stratified on level 3 / dev / pool
+ecommerce_ner/scale_labels.py  # raw 9B labels -> Studio schema (+ annotator, prompt_version), failure gate, 9B-vs-35B check
+ecommerce_ner/badge_fast.py    # batched BADGE embeddings (spaCy upper W / transformer lower W), eval-mode oracle loss,
+                               #   torch k-means++ (GPU, CPU fallback)
+ecommerce_ner/scale_study.py   # ScaleRunConfig, ScaleData, Spacy/TransformerBackbone, get_base_model, run_scale_run,
+                               #   measure_round / project_cost (timing mode), learning_curve
+experiments/scale_prep.py      # fetch | split | inputs | check-inputs | check-annotator | finalize
+experiments/badge_scale.py     # run | timing | learning-curve (resumable, ProtocolMismatch)
+experiments/badge_scale_report.py   # curves, per-seed gaps, Wilcoxon, sub-category tables -> docs/BADGE_SCALE_REPORT.md
+scripts/llm_gold/label_at_scale.py  # stdlib 9B driver: N servers, append-only, fails loudly
+scripts/cluster/label_scale.sbatch, badge_scale.sbatch
+tests/test_scale_{data,labels,study,runner,report,transformer}.py, test_badge_fast.py
+```
+
 ## 4. The lifecycle (how pieces connect)
 
 ```
@@ -433,7 +453,8 @@ Studio shows the verdict and can apply its fixes).
   round 5, partly rounds 3-4; re-run with the abort-on-Judge-failure guard); transformer backbone not run. Regenerate tables:
   `python experiments/make_report.py --level1-dir data_processed/experiments/level1_v2 --level2-tags tuned-v2 --level3-tags sim-v2 llm-v2
   [--tag-note TAG TEXT]` -> docs/STUDY_RESULTS.md.
-- Tests: `pytest -q tests/ -p no:cacheprovider` — 208 passed, 1 skipped (~2 min, 16 files:
+- Tests: `pytest -q tests/ -p no:cacheprovider` — **275 passed, 2 skipped in `.venv` (~2 min); 280 passed, 0 skipped in `.venv-trf`** as of 16 Oct 2026 (the
+  BADGE-at-scale files `test_badge_fast`, `test_scale_{data,labels,prep,study,runner,report,transformer}` added 68 tests; before that 208 passed, 1 skipped, 16 files:
   test_pipeline, test_web, test_study, test_online_ltr, test_ranking_bandits,
   test_llm_components, test_llm_gold, test_gate, test_strat_gold, test_phase4,
   test_transformer_config, test_tune_level2, test_level1_extra, test_audit_fixes{,_prod,_study}).
@@ -451,3 +472,108 @@ Studio shows the verdict and can apply its fixes).
   tests never touch `products.csv`.
 - Adding entity labels: update `EntityTaxonomy` in `config.py` AND pattern banks in
   `bootstrapper.py` (see docs/MODEL_EXTENSION_GUIDE.md §3).
+
+## 10. BADGE vs random at scale (Oct 2026)
+
+Question: can BADGE reliably beat random for product-title NER at realistic scale? 50k random base titles per seed,
+BADGE vs random batches (10k / 5k / 1k) up to 100k labels, retrained FROM SCRATCH each round, on the spaCy CNN and
+roberta-base. Everything is labelled by the Qwen3.5-9B (no 35B labels in training or the primary test set).
+
+**Data (`data_processed/scale/`, gitignored)**: `meta_slim.jsonl` (1,288,213 rows of the raw Cell Phones metadata) ->
+`splits/{test,dev,pool}.jsonl + manifest.json` (seed 42) -> `label_inputs.jsonl` -> `labels.jsonl` (raw 9B output) ->
+`labelled/labelled_{test,dev,pool}.jsonl` (Studio schema + `subcategory`, `annotator`, `prompt_version`) -> `runs/<tag>/`.
+Sub-categories at two levels of the raw `categories` path, both recorded on every title and both reported:
+`subcat_l2` = `categories[1]` (8 groups at the 1,000-title merge threshold; Accessories is a 369k catch-all) and
+`subcat_l3` = `categories[1] > categories[2]` (a rare level-3 value falls back to its level-2 value, a still-rare
+fallback to `other`; titles without a path are `uncategorised`). The test set is stratified on level 3
+(`scale-prep split --strata-level 3`, the default): 30 strata x 500 = 15,000 test titles, dev 5,000, pool 485,294,
+505,294 labelling inputs. Level-2 test counts are unbalanced (Accessories 6,500 ... other 458) but every group has
+>= 458. Labelled rows carry `subcategory` (level 3) and `subcategory_l2`; each round stores `test.per_category`
+(level 3) and `test.per_category_l2`, and `selected.by_stratum` / `by_stratum_l2`.
+
+**Labelling done (17-18 Oct 2026, ada jobs 24347-24350 = 4x 9B servers, client as an `srun --overlap` step).**
+Annotator check: 9B vs 35B gold_test mention F1 0.795 (`annotator_check/result.json`). Full run: 505,294 titles in
+21.6 h (6.5 titles/s on 4 GPUs, prefix cache hits ~2,370 of ~2,490 prompt tokens; decode-bound at ~94 output
+tokens/title). 52 titles hit `--max-tokens 1536` (temperature-0 repetition loops); a retry at 4096 recovered 6,
+the other 46 (all pool) were dropped with `scale-prep finalize --drop-failed` (ids in `labelled/report.json`).
+Result: test 15,000 / dev 5,000 / pool 485,248, one prompt version `v1-0e019e788e`, 1.3% zero-entity titles.
+Copied to `/home2/$USER/scale/labelled` on ada.
+
+**Results so far (`docs/BADGE_SCALE_REPORT.md`, runs in `/home2/$USER/scale/runs/main`, local copy `data_processed/scale/runs/main`).**
+spaCy CNN, batch 10k, 20 seeds (done 20 Oct 2026, jobs 27472/27473, ~21 h each): BADGE beats random on F1 AUC by +0.0005
+(13/20 seeds, Wilcoxon p = 0.019), final F1 0.7872 vs 0.7864 (14/20); test-loss AUC -0.0065 (12/20, p = 0.20, not significant).
+In labels: BADGE's F1 at 70k-90k equals random's at ~3-4k more labels (~10-15% of the added labels; rough, the random curve is
+noisy). BADGE's own train loss rises steeply (it picks harder titles). Transformer timing (job 27466, `runs/timing_trf`):
+a 60k round trains in 29 min; BADGE embed 26 min + pick 29 min (10k); grid 750 GPU-h for 6 seeds, 1k batches = 544 of them.
+spaCy 5k, 20 seeds (done 21 Oct, 29532/29533, ~41 h each): BADGE better on BOTH AUCs, F1 +0.0008 (17/20, p < 0.001),
+test loss -0.0122 (16/20, p = 0.001); ~2-5k labels saved mid-curve, but at 100k the final F1 gap shrinks to +0.0004 (11/20).
+Transformer 5k, 6 seeds (done 23 Oct): test-loss AUC -0.0197 (6/6, p = 0.031, the minimum at n = 6), F1 AUC +0.0010
+(4/6, p = 0.16), final F1 0.8100 vs 0.8078 (5/6); random leads the first two rounds, BADGE after. Small-start control
+(`runs/smallbase`, `docs/BADGE_SCALE_SMALLBASE.md`, done 23 Oct): n0 5k -> 50k, batch 5k, 20 seeds: F1 AUC +0.0027
+(19/20, p < 0.001), test-loss AUC -0.0587 (20/20); BADGE matches random with 1.2k-6.2k fewer labels (~18% of the added
+labels from 25k on), ~3x the gap at n0 = 50k; final F1 at 50k +0.0008 (14/20).
+Transformer 10k was dropped by the owner (20 Oct) after 2 complete paired
+seeds (0, 3; kept in `runs/main/transformer/b10000` as a pilot, seeds 1 and 4 partial). Transformer 5k, seeds 0-5, one job
+per seed (30435-30440, `--cpus-per-task=4 --mem=16G`, peak RSS 13 GB). Small-start control (owner, 20 Oct): spaCy,
+n0 = 5k, batch 5k, to 50k labels, 20 seeds, tag `smallbase` (30441/30442, after the spaCy 5k jobs): does BADGE gain more
+where the learning curve is steep? 1k cell, cut down (20-21 Nov, jobs 95451/95452, tag `cut1k`, `docs/BADGE_SCALE_CUT1K.md`): spaCy, batch 1k, 50k -> 60k; the owner stopped it at 13 complete paired seeds (~25 h) as not worth finishing: F1 AUC +0.0003 (9/13, p = 0.22), test-loss AUC -0.0082 (9/13, p = 0.08), final F1 -0.0017 (6/13). No reliable gain from 1k batches at n0 = 50k. Write-up of the whole study: `docs/BADGE_SCALE_WRITEUP.md`; labels saved with seed-bootstrap CIs: `experiments/badge_scale_savings.py` -> `docs/badge_scale/label_savings.json`. The GPU-pick lock is per
+Slurm job (`gpu_lock_path`): with one node-wide lock, two jobs on one node waited on each other's picks.
+
+**Commands** (all through `ecommerce-ner experiment <name> ...`, or the script directly):
+
+```bash
+ecommerce-ner experiment scale-prep fetch                  # ~25 min at 3 MB/s, resumable (HF CDN resets streams)
+ecommerce-ner experiment scale-prep split                  # dedupe + strata + splits (30 s)
+ecommerce-ner experiment scale-prep inputs                 # 495,452 labelling inputs (test first)
+ecommerce-ner experiment scale-prep check-inputs           # the 500 gold_test titles, for the annotator check
+#   ... cluster: scripts/cluster/label_scale.sbatch (see its header) ...
+ecommerce-ner experiment scale-prep check-annotator --labels <check labels.jsonl>   # 9B vs 35B, expect ~0.80
+ecommerce-ner experiment scale-prep finalize --labels labels.jsonl                  # exit 1 unless failures == 0
+ecommerce-ner experiment badge-scale timing                # one seed, one round per batch size, both backbones
+ecommerce-ner experiment badge-scale learning-curve        # random-only 1k/5k/10k/25k/50k
+ecommerce-ner experiment badge-scale run --backbone spacy --batches 10000 --seeds 0 1 2 3 4 5 --workers 7 --embed-slots 2
+ecommerce-ner experiment badge-scale-report --runs-dir data_processed/scale/runs/main
+```
+
+**Gotchas**
+- BADGE layer per backbone (`badge_fast.scoring_layer`): spaCy CNN (`use_upper=true`) = the `upper` Linear W
+  (nO x hidden_width = 1,344 dims for 5 labels); transformer (`use_upper=false`, `ner.model.layers[-1]` is a `noop`!) =
+  the `lower` PrecomputableAffine W, shape (nF=3, nO, nP=2, hidden_width=64) = 8,064 dims, exact (no projection).
+  Its input is the head's Linear(768 -> 64) output, not the 768-d vector; padded state slots (id -1) add nothing to W.
+- `batched_gradient_embeddings` equals `BadgeSampler.gradient_embedding` (tested allclose) but walks a whole batch of
+  titles per step, capturing d_scores (`get_batch_loss`, per state, unnormalised) and the scoring layer's input. The
+  transformer path is checked against torch autograd. Run it eval-mode: `ner.model(docs, is_train=False)` + `predict`
+  (no hard-coded 0.1 state dropout, no HF dropout).
+- Loss = `sum (d_scores ** 2)` per state, the quantity `nlp.update` reports as `losses["ner"]`, in eval mode, mean per title
+  (`badge_fast.ner_oracle_loss`). Train loss is computed on the labelled set AFTER training, not the running loss.
+- A blank NER needs `nlp.initialize` before `EcommerceNERTrainer.train` (E022: no 'O' transition otherwise;
+  `create_blank` + `train` alone only worked from `en_core_web_sm`). Seed (`spacy.util.fix_random_seed`) BEFORE
+  `initialize`, otherwise the weight init is unseeded and runs are not reproducible (this broke resume equality).
+- `spacy train` only evaluates at multiples of `eval_frequency` (and step 0): `transformer_schedule` rounds `max_steps` up to one.
+  On CPU the config's fp16 `mixed_precision` is overridden to false (tests only).
+- Runs checkpoint their JSON after every round; spaCy also keeps a small model checkpoint next to it
+  (`<run>.ckpt`, removed on completion), the transformer retrains the last model on resume (500 MB/run is too much disk).
+  Base models are cached per (backbone, seed) under `--cache-dir` with a spec marker; a different spec raises.
+- Workers are SPAWNED (`badge_scale.worker_context`): thinc probes CUDA when spaCy is imported, so a forked worker dies
+  with `cudaErrorInitializationError` on a GPU node (ada job 27356). The worker functions (`init_worker`, `base_job`,
+  `run_job`) live in `ecommerce_ner.scale_study` so spawned workers can unpickle them under `ecommerce-ner experiment`.
+  Threads per worker: `BADGE_SCALE_THREADS` (default 1).
+- Spawned workers share nothing, so each holds its own copy of the data: `ScaleData.load` keeps only `STUDY_FIELDS`
+  (slimmed line by line, entities as tuples): 0.62 GB per worker instead of 1.9 GB, same `fingerprint`. Measured peak
+  per spaCy worker in a late round (100k labelled, 385k pool): 2.9 GB, 4.8 GB while it holds its float32 BADGE matrix
+  (2.0 GB). 8 workers in a 30 GB job overflowed (27411/27412); use `--workers 7 --embed-slots 2` (a semaphore: at most
+  2 workers hold a matrix at once; it does not change picks and is not part of the protocol).
+- Base models are cached on node-local `/ssd_scratch`; `badge_scale.sbatch` mirrors them to `/home2/$USER/scale/base_mirror`
+  when `BASE_MIRROR` / `BASE_CACHE` are exported, so a resubmitted job on another node does not retrain them.
+- `.venv-trf` (spacy-transformers) runs the whole suite including `tests/test_scale_transformer.py` (a tiny RoBERTa
+  built offline); in `.venv` that file is skipped. pyproject now has `[tool.setuptools.packages.find]`
+  (the flat layout otherwise breaks `pip install -e .`) and a `scale` extra (torch, scipy, matplotlib).
+- This machine's PyPI route is ~90 KB/s: `uv pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple` is faster;
+  torch from `https://download.pytorch.org/whl/cpu` (2 MB/s); the en_core_web_sm wheel from GitHub is ~35 KB/s (download it once).
+  `pkill -f` / `pgrep -f` in a shell whose command line contains the pattern kills that shell (again, see CLUSTER.md).
+- **Local timing (16 Oct 2026, 1 thread, spaCy CNN, ner_gold-pseudo-labelled stand-in data since the 9B labels do
+  not exist yet; real labels change the epoch count)**: base model on 50k titles, 10 epochs: 20 min (2.4 ms/title/epoch);
+  one round at 60k titles: 24 ms/title = 24 min; eval (train + test loss, test F1) 70 s; BADGE embedding 576 titles/s
+  (13 min for the whole 436k pool, one thread); k-means++ on the CPU 109 ms per pick at N = 60k, i.e. hours at the full
+  pool, so picking needs the GPU. Projected spaCy grid, 20 seeds, both samplers, GPU picks: about 1,660 CPU-hours
+  (10k: 134, 5k: 260, 1k: 1,264), 0.25 week of the 40-CPU cap. Transformer: not measured (no CUDA torch on the workstation).
